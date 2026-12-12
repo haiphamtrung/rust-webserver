@@ -10,6 +10,7 @@ Webserver nhỏ gọn viết bằng [Rust](https://www.rust-lang.org/) + [axum](
 ## Tính năng
 
 - JWT HS256 (access + refresh token, rotation dùng 1 lần, logout thu hồi qua `jti`)
+- User + token store bền trong **SQLite** (Argon2 password hash), sống qua restart
 - Static files + SPA fallback, 404 JSON cho `/api/*` lạ
 - An toàn concurrency: refresh song song cùng token chỉ 1 request thắng
 - 25 integration tests + 21 smoke test end-to-end, CI fmt/clippy/test/verify
@@ -37,7 +38,8 @@ Server mặc định chạy tại `http://localhost:3000`.
 | `JWT_SECRET` | dev secret + cảnh báo | Secret ký JWT (≥ 16 ký tự) — **bắt buộc đặt khi production** |
 | `TOKEN_TTL_SECS` | `3600` | Thời hạn access token (giây) |
 | `REFRESH_TTL_SECS` | `604800` | Thời hạn refresh token (giây) |
-| `DEMO_USER` / `DEMO_PASS` | `admin` / `secret123` | Credentials demo |
+| `ADMIN_USER` / `ADMIN_PASS` | `admin` / `ChaoRust2024!` | User seed lần đầu (chỉ khi DB chưa có user) |
+| `DATABASE_URL` | `data/app.db` | File SQLite (users + token store) |
 
 ### Test & verify
 
@@ -79,7 +81,7 @@ Ví dụ nhanh:
 # login
 TOKEN=$(curl -s -X POST localhost:3000/api/login \
   -H "Content-Type: application/json" \
-  -d '{"username":"admin","password":"secret123"}' | python3 -c 'import sys,json; print(json.load(sys.stdin)["access_token"])')
+  -d '{"username":"admin","password":"ChaoRust2024!"}' | python3 -c 'import sys,json; print(json.load(sys.stdin)["access_token"])')
 
 # gọi protected route
 curl localhost:3000/api/hello -H "Authorization: Bearer $TOKEN"
@@ -93,4 +95,4 @@ curl localhost:3000/api/hello -H "Authorization: Bearer $TOKEN"
 
 ## Lưu ý production
 
-Demo user hardcode trong code — production phải thay bằng DB + hash mật khẩu (argon2). Used/revoked token store đang in-memory (mất khi restart) — nên chuyển Redis/DB và dùng `SETNX`/Lua thay Mutex.
+User + token store đã ở SQLite bền (Argon2 hash mật khẩu). Với multi-instance, SQLite single-writer không đủ — chuyển PostgreSQL/Redis và dùng atomic op (SETNX/Lua) thay Mutex process-wide.

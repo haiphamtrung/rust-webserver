@@ -9,7 +9,6 @@ use axum::{
 };
 use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, Validation};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -25,6 +24,178 @@ use tower_http::trace::TraceLayer;
 // State
 // ---------------------------------------------------------------------------
 
+/// Store SQLite bền: users (Argon2 hash) + jti đã dùng/đã thu hồi (SPEC §5, §3)
+#[derive(Clone)]
+struct Db {
+    conn: Arc<Mutex<rusqlite::Connection>>,
+}
+
+impl Db {
+    /// Mở (tạo mới nếu chưa có) file SQLite, tạo schema, seed user admin lần đầu.
+    fn open(path: &str) -> Self {
+        if let Some(dir) = std::path::Path::new(path).parent() {
+            if !dir.as_os_str().is_empty() {
+                std::fs::create_dir_all(dir).expect("tạo thư mục DB thất bại");
+            }
+        }
+        let conn = rusqlite::Connection::open(path)
+            .unwrap_or_else(|e| panic!("không mở được SQLite {path}: {e}"));
+        Self::from_conn(conn)
+    }
+
+    /// DB in-memory cho test — isolation hoàn toàn giữa các test.
+    #[cfg(test)]
+    fn open_in_memory() -> Self {
+        let conn = rusqlite::Connection::open_in_memory().expect("mở SQLite in-memory thất bại");
+        Self::from_conn(conn)
+    }
+
+    fn from_conn(conn: rusqlite::Connection) -> Self {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS users (
+                username TEXT PRIMARY KEY,
+                password_hash TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS used_jti (
+                jti TEXT PRIMARY KEY,
+                used_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS revoked_jti (
+                jti TEXT PRIMARY KEY,
+                revoked_at INTEGER NOT NULL
+            );",
+        )
+        .expect("tạo schema SQLite thất bại");
+
+        let db = Self {
+            conn: Arc::new(Mutex::new(conn)),
+        };
+        db.seed_admin_if_empty();
+        db
+    }
+
+    /// Seed user admin lần đầu khi bảng users còn trống (SPEC §5).
+    fn seed_admin_if_empty(&self) {
+        let count: i64 = self
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))
+            .expect("đếm users thất bại");
+        if count > 0 {
+            return;
+        }
+        let admin = std::env::var("ADMIN_USER").unwrap_or_else(|_| "admin".to_string());
+        let pass = std::env::var("ADMIN_PASS").unwrap_or_else(|_| "ChaoRust2024!".to_string());
+        let hash = hash_password(&pass);
+        self.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT OR IGNORE INTO users (username, password_hash) VALUES (?1, ?2)",
+                rusqlite::params![admin, hash],
+            )
+            .expect("seed admin thất bại");
+        eprintln!("👤 Đã seed user admin vào SQLite (lần chạy đầu).");
+    }
+
+    /// Verify user/password bằng Argon2 (SPEC §5). Sai/thiếu user cùng 1 thông báo.
+    fn verify_user(&self, username: &str, password: &str) -> bool {
+        let hash: Option<String> = self
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT password_hash FROM users WHERE username = ?1",
+                rusqlite::params![username],
+                |r| r.get(0),
+            )
+            .ok();
+        match hash {
+            Some(h) => verify_password(&h, password),
+            // user không tồn tại: trả false, cùng thông báo với sai mật khẩu
+            None => false,
+        }
+    }
+
+    /// jti đã nằm trong revoked_jti chưa?
+    fn is_revoked(&self, jti: &str) -> bool {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT 1 FROM revoked_jti WHERE jti = ?1")
+            .unwrap();
+        stmt.exists(rusqlite::params![jti]).unwrap()
+    }
+
+    /// Đánh dấu jti đã dùng (rotation). Trả về false nếu đã dùng rồi.
+    fn mark_used(&self, jti: &str) -> bool {
+        let now = now_unix() as i64;
+        self.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT OR IGNORE INTO used_jti (jti, used_at) VALUES (?1, ?2)",
+                rusqlite::params![jti, now],
+            )
+            .unwrap()
+            > 0
+    }
+
+    fn is_used(&self, jti: &str) -> bool {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT 1 FROM used_jti WHERE jti = ?1")
+            .unwrap();
+        stmt.exists(rusqlite::params![jti]).unwrap()
+    }
+
+    /// Thu hồi jti. Trả về false nếu đã thu hồi rồi.
+    fn revoke(&self, jti: &str) -> bool {
+        let now = now_unix() as i64;
+        self.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT OR IGNORE INTO revoked_jti (jti, revoked_at) VALUES (?1, ?2)",
+                rusqlite::params![jti, now],
+            )
+            .unwrap()
+            > 0
+    }
+
+    /// Đếm số jti đã dùng — chỉ dùng cho test.
+    #[cfg(test)]
+    fn used_count(&self) -> i64 {
+        self.conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM used_jti", [], |r| r.get(0))
+            .unwrap()
+    }
+}
+
+/// Hash mật khẩu Argon2 (salt ngẫu nhiên nhúng trong hash, chuẩn PHC).
+fn hash_password(password: &str) -> String {
+    use argon2::password_hash::{rand_core::OsRng, SaltString};
+    use argon2::{Argon2, PasswordHasher};
+    let salt = SaltString::generate(&mut OsRng);
+    Argon2::default()
+        .hash_password(password.as_bytes(), &salt)
+        .expect("hash mật khẩu thất bại")
+        .to_string()
+}
+
+/// Verify mật khẩu so với hash Argon2 đã lưu.
+fn verify_password(hash: &str, password: &str) -> bool {
+    use argon2::{Argon2, PasswordHash, PasswordVerifier};
+    match PasswordHash::new(hash) {
+        Ok(parsed) => Argon2::default()
+            .verify_password(password.as_bytes(), &parsed)
+            .is_ok(),
+        Err(_) => false,
+    }
+}
+
 /// Trạng thái toàn cục của server
 #[derive(Clone)]
 struct AppState {
@@ -33,12 +204,11 @@ struct AppState {
     jwt_secret: String,
     access_ttl_secs: u64,
     refresh_ttl_secs: u64,
-    /// jti của các refresh token đã dùng (rotation: dùng 1 lần). Production phải dùng store bền.
-    used_refresh_jti: Arc<Mutex<HashSet<String>>>,
-    /// jti của các refresh token đã bị thu hồi bởi logout (SPEC §2.8)
-    revoked_refresh_jti: Arc<Mutex<HashSet<String>>>,
+    /// Store bền: users + used_jti + revoked_jti trong SQLite (SPEC §5, §3)
+    db: Db,
     /// Lock chung cho thao tác check-and-insert jti giữa refresh & logout,
-    /// tránh race: 1 token được cả refresh VÀ logout cùng thành công (SPEC §2.7)
+    /// tránh race: 1 token được cả refresh VÀ logout cùng thành công (SPEC §2.7).
+    /// SQLite single-writer nên một lock process-wide là đủ cho 1 instance.
     jti_lock: Arc<Mutex<()>>,
 }
 
@@ -57,21 +227,20 @@ impl AppState {
         )
     }
 
-    /// Alias tiện cho test: chỉ đặt TTL access, refresh mặc định 7 ngày.
-    #[cfg(test)]
-    fn with_secret(jwt_secret: String, access_ttl_secs: u64) -> Self {
-        Self::with_secret_and_refresh(jwt_secret, access_ttl_secs, 604800)
+    fn with_secret_and_refresh(jwt_secret: String, access_ttl: u64, refresh_ttl: u64) -> Self {
+        let db_path = std::env::var("DATABASE_URL").unwrap_or_else(|_| "data/app.db".to_string());
+        Self::with_db(Db::open(&db_path), jwt_secret, access_ttl, refresh_ttl)
     }
 
-    fn with_secret_and_refresh(jwt_secret: String, access_ttl: u64, refresh_ttl: u64) -> Self {
+    /// Như trên nhưng dùng DB có sẵn (test dùng in-memory).
+    fn with_db(db: Db, jwt_secret: String, access_ttl: u64, refresh_ttl: u64) -> Self {
         Self {
             start_time: Instant::now(),
             request_count: Arc::new(AtomicUsize::new(0)),
             jwt_secret,
             access_ttl_secs: access_ttl,
             refresh_ttl_secs: refresh_ttl,
-            used_refresh_jti: Arc::new(Mutex::new(HashSet::new())),
-            revoked_refresh_jti: Arc::new(Mutex::new(HashSet::new())),
+            db,
             jti_lock: Arc::new(Mutex::new(())),
         }
     }
@@ -179,17 +348,13 @@ fn decode_token(secret: &str, token: &str) -> Result<Claims, jsonwebtoken::error
     .map(|d| d.claims)
 }
 
-/// POST /api/login — đăng nhập nhận user/password demo, trả cặp JWT
-/// (Demo: hardcoded user. Thực tế nên kiểm tra qua DB.)
+/// POST /api/login — đăng nhập kiểm tra user qua SQLite (Argon2), trả cặp JWT (SPEC §5).
 async fn login(
     State(state): State<AppState>,
     Json(payload): Json<LoginRequest>,
 ) -> Result<Json<TokenPairResponse>, (StatusCode, Json<serde_json::Value>)> {
-    // User demo — đọc từ env hoặc dùng mặc định
-    let demo_user = std::env::var("DEMO_USER").unwrap_or_else(|_| "admin".to_string());
-    let demo_pass = std::env::var("DEMO_PASS").unwrap_or_else(|_| "secret123".to_string());
-
-    if payload.username != demo_user || payload.password != demo_pass {
+    // Verify qua Argon2 trong SQLite; sai/thiếu user cùng 1 thông báo chung
+    if !state.db.verify_user(&payload.username, &payload.password) {
         return Err((
             StatusCode::UNAUTHORIZED,
             Json(serde_json::json!({ "error": "sai tên đăng nhập hoặc mật khẩu" })),
@@ -233,14 +398,14 @@ async fn logout(State(state): State<AppState>, Json(payload): Json<RefreshReques
         None => return unauthorized("refresh token thiếu jti"),
     };
     let _guard = state.jti_lock.lock().unwrap();
-    if state.revoked_refresh_jti.lock().unwrap().contains(&jti) {
+    if state.db.is_revoked(&jti) {
         return unauthorized("refresh token đã bị thu hồi");
     }
     // Token đã được dùng để refresh -> không logout được nữa
-    if state.used_refresh_jti.lock().unwrap().contains(&jti) {
+    if state.db.is_used(&jti) {
         return unauthorized("refresh token đã được sử dụng");
     }
-    state.revoked_refresh_jti.lock().unwrap().insert(jti);
+    state.db.revoke(&jti);
 
     Json(serde_json::json!({ "status": "logged_out" })).into_response()
 }
@@ -268,10 +433,10 @@ async fn refresh(State(state): State<AppState>, Json(payload): Json<RefreshReque
         None => return unauthorized("refresh token thiếu jti"),
     };
     let _guard = state.jti_lock.lock().unwrap();
-    if state.revoked_refresh_jti.lock().unwrap().contains(&jti) {
+    if state.db.is_revoked(&jti) {
         return unauthorized("refresh token đã bị thu hồi");
     }
-    if !state.used_refresh_jti.lock().unwrap().insert(jti.clone()) {
+    if !state.db.mark_used(&jti) {
         return unauthorized("refresh token đã được sử dụng");
     }
     drop(_guard);
@@ -488,8 +653,16 @@ mod tests {
 
     const TEST_SECRET: &str = "test-secret-0123456789abcdef";
 
+    const TEST_ADMIN_USER: &str = "admin";
+    const TEST_ADMIN_PASS: &str = "ChaoRust2024!";
+
+    /// State với DB in-memory riêng — các test không dùng chung file DB.
     fn test_state(ttl: u64) -> AppState {
-        AppState::with_secret(TEST_SECRET.to_string(), ttl)
+        test_state_with_db(Db::open_in_memory(), ttl)
+    }
+
+    fn test_state_with_db(db: Db, ttl: u64) -> AppState {
+        AppState::with_db(db, TEST_SECRET.to_string(), ttl, 604800)
     }
 
     /// Tạo token tự ký với exp/typ/jti tuỳ ý.
@@ -579,19 +752,13 @@ mod tests {
 
     #[tokio::test]
     async fn login_ok_returns_token_pair_and_ttls() {
-        // login đọc DEMO_USER/DEMO_PASS từ env — set chắc chắn trong test này
-        std::env::set_var("DEMO_USER", "admin");
-        std::env::set_var("DEMO_PASS", "secret123");
-        let state = AppState::with_secret_and_refresh(TEST_SECRET.to_string(), 7200, 99999);
+        // seed admin bằng env riêng cho test này (DB in-memory)
+        std::env::set_var("ADMIN_USER", TEST_ADMIN_USER);
+        std::env::set_var("ADMIN_PASS", TEST_ADMIN_PASS);
+        let state = AppState::with_db(Db::open_in_memory(), TEST_SECRET.to_string(), 7200, 99999);
         let app = build_app(state);
-        let (status, body) = call(
-            app,
-            "POST",
-            "/api/login",
-            &json_headers(),
-            Some(r#"{"username":"admin","password":"secret123"}"#),
-        )
-        .await;
+        let body = format!(r#"{{"username":"{TEST_ADMIN_USER}","password":"{TEST_ADMIN_PASS}"}}"#);
+        let (status, body) = call(app, "POST", "/api/login", &json_headers(), Some(&body)).await;
         assert_eq!(status, 200);
         assert_eq!(body["token_type"], "Bearer");
         assert_eq!(body["access_expires_in"], 7200);
@@ -700,6 +867,76 @@ mod tests {
         assert_eq!(status, 200);
         assert_eq!(body["echo"], "xin chao");
         assert!(body["received_at_unix"].as_u64().unwrap() > 0);
+    }
+
+    #[tokio::test]
+    async fn login_with_hashed_password_succeeds_and_plaintext_not_stored() {
+        // SPEC §5: mật khẩu lưu dạng Argon2 hash, không plaintext
+        std::env::set_var("ADMIN_USER", TEST_ADMIN_USER);
+        std::env::set_var("ADMIN_PASS", TEST_ADMIN_PASS);
+        let db = Db::open_in_memory();
+        let hash: String = db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT password_hash FROM users WHERE username = ?1",
+                rusqlite::params![TEST_ADMIN_USER],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(hash.starts_with("$argon2"), "hash phải là Argon2: {hash}");
+        assert!(!hash.contains(TEST_ADMIN_PASS), "hash không chứa plaintext");
+        assert!(db.verify_user(TEST_ADMIN_USER, TEST_ADMIN_PASS));
+        assert!(!db.verify_user(TEST_ADMIN_USER, "sai-mat-khau"));
+        assert!(!db.verify_user("khong-ton-tai", TEST_ADMIN_PASS));
+    }
+
+    #[tokio::test]
+    async fn token_store_survives_reopen_of_same_db_file() {
+        // SPEC §3: token store bền — jti đã dùng sống qua "restart" (mở lại cùng file)
+        let dir = std::env::temp_dir().join(format!("rust-webserver-test-{}", now_unix()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("app.db");
+        let path_str = db_path.to_str().unwrap().to_string();
+
+        // "restart" 1: dùng token, rotation ghi jti vào DB
+        std::env::set_var("DATABASE_URL", &path_str);
+        let jti = "jti-persist-1";
+        {
+            let state = test_state_with_db(Db::open(&path_str), 3600);
+            let rt = refresh_token(TEST_SECRET, 3600, jti);
+            let body = format!(r#"{{"refresh_token":"{rt}"}}"#);
+            let app = build_app(state.clone());
+            let (status, _) = call(
+                app,
+                "POST",
+                "/api/auth/refresh",
+                &json_headers(),
+                Some(&body),
+            )
+            .await;
+            assert_eq!(status, 200);
+        }
+        // "restart" 2: mở lại cùng file — jti vẫn còn trong used_jti
+        {
+            let db = Db::open(&path_str);
+            assert!(db.is_used(jti), "jti phải sống qua restart");
+            let rt = refresh_token(TEST_SECRET, 3600, jti);
+            let body = format!(r#"{{"refresh_token":"{rt}"}}"#);
+            let app = build_app(test_state_with_db(db, 3600));
+            let (status, resp) = call(
+                app,
+                "POST",
+                "/api/auth/refresh",
+                &json_headers(),
+                Some(&body),
+            )
+            .await;
+            assert_eq!(status, 401);
+            assert_eq!(resp["error"], "refresh token đã được sử dụng");
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     // --- Refresh token (SPEC §2.7) ------------------------------------------
@@ -853,7 +1090,7 @@ mod tests {
         assert_eq!(ok, 1, "đúng 1 request được refresh");
         assert_eq!(used_401, N - 1, "còn lại đều 401 đã sử dụng");
         // store chỉ ghi đúng 1 jti
-        assert_eq!(state.used_refresh_jti.lock().unwrap().len(), 1);
+        assert_eq!(state.db.used_count(), 1);
     }
 
     #[tokio::test]
@@ -895,16 +1132,8 @@ mod tests {
         let (s_refresh, _) = r1.await.unwrap();
         let (s_logout, _) = r2.await.unwrap();
 
-        let used = state
-            .used_refresh_jti
-            .lock()
-            .unwrap()
-            .contains("jti-race-2");
-        let revoked = state
-            .revoked_refresh_jti
-            .lock()
-            .unwrap()
-            .contains("jti-race-2");
+        let used = state.db.is_used("jti-race-2");
+        let revoked = state.db.is_revoked("jti-race-2");
         match (s_refresh, s_logout) {
             (200, 401) => assert!(used && !revoked, "refresh thắng: token phải ở used set"),
             (401, 200) => assert!(revoked && !used, "logout thắng: token phải ở revoked set"),

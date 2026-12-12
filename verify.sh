@@ -14,7 +14,9 @@ PORT="${PORT:-3100}"                     # port riêng để không đụng serv
 BASE="http://localhost:$PORT"
 export PORT
 export JWT_SECRET="${JWT_SECRET:-smoke-test-secret-0123456789}"
-export DEMO_USER=admin DEMO_PASS=secret123
+export ADMIN_USER=admin ADMIN_PASS="ChaoRust2024!"
+export DATABASE_URL="$PWD/data/verify-app.db"
+rm -f "$DATABASE_URL"
 
 PASS=0; FAIL=0
 SERVER_PID=""
@@ -64,7 +66,7 @@ code=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$BASE/api/login" -H "Cont
 [ "$code" = "401" ]; check "POST /api/login sai mật khẩu -> 401" $?
 
 # 4. POST /api/login đúng -> cặp token
-resp=$(curl -s -X POST "$BASE/api/login" -H "Content-Type: application/json" -d '{"username":"admin","password":"secret123"}')
+resp=$(curl -s -X POST "$BASE/api/login" -H "Content-Type: application/json" -d '{"username":"admin","password":"ChaoRust2024!"}')
 TOKEN=$(echo "$resp" | python3 -c 'import sys,json; print(json.load(sys.stdin).get("access_token",""))')
 REFRESH=$(echo "$resp" | python3 -c 'import sys,json; print(json.load(sys.stdin).get("refresh_token",""))')
 [ -n "$TOKEN" ] && [ -n "$REFRESH" ]; check "POST /api/login đúng -> nhận cặp token" $?
@@ -118,7 +120,7 @@ echo "$body" | grep -q "đã được sử dụng"; check "refresh token dùng l
 
 # 13b. Logout rồi dùng token đó để refresh -> 401 đã thu hồi (SPEC §2.8)
 #      Lưu ý: $REFRESH đã bị case 13 dùng (rotation) -> phải login lại lấy token tươi
-PAIR2=$(curl -s -X POST "$BASE/api/login" -H "Content-Type: application/json" -d '{"username":"admin","password":"secret123"}')
+PAIR2=$(curl -s -X POST "$BASE/api/login" -H "Content-Type: application/json" -d '{"username":"admin","password":"ChaoRust2024!"}')
 FRESH_RT=$(echo "$PAIR2" | python3 -c 'import sys,json; print(json.load(sys.stdin)["refresh_token"])')
 body=$(curl -s -X POST "$BASE/api/auth/logout" -H "Content-Type: application/json" -d "{\"refresh_token\":\"$FRESH_RT\"}")
 echo "$body" | grep -q '"status":"logged_out"'; check "POST /api/auth/logout -> logged_out" $?
@@ -156,7 +158,7 @@ code=$(curl -s -o /dev/null -w "%{http_code}" "$BASE/health")
 
 # 17. Concurrency (SPEC §2.7): 8 request refresh song song cùng 1 token,
 #     login lại để lấy token tươi, đếm kết quả — đúng 1 thành công, 7 còn lại 401
-PAIR=$(curl -s -X POST "$BASE/api/login" -H "Content-Type: application/json" -d '{"username":"admin","password":"secret123"}')
+PAIR=$(curl -s -X POST "$BASE/api/login" -H "Content-Type: application/json" -d '{"username":"admin","password":"ChaoRust2024!"}')
 RACE_RT=$(echo "$PAIR" | python3 -c 'import sys,json; print(json.load(sys.stdin)["refresh_token"])')
 RESULTS=$(for i in $(seq 1 8); do
   curl -s -o /dev/null -w "%{http_code}\n" -X POST "$BASE/api/auth/refresh" \

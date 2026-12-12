@@ -4,7 +4,8 @@ Thuật ngữ của project. Chỉ định nghĩa, không chứa chi tiết tri�
 
 - **Public route**: endpoint không đòi xác thực (`/`, `/health`, `POST /api/login`).
 - **Protected route**: endpoint nằm sau nhóm `/api` (trừ login), đòi JWT hợp lệ trong header `Authorization: Bearer`.
-- **Demo user**: cặp user/password cứng dùng cho môi trường demo (`admin`/`secret123`), không phải tài khoản production.
+- **Seed user**: tài khoản admin mặc định được tạo tự động vào SQLite lần đầu server chạy (password hash Argon2); đổi qua env `ADMIN_USER`/`ADMIN_PASS`, chỉ áp dụng khi DB chưa có user.
+- **Password hash**: bản digest Argon2 của mật khẩu, lưu trong SQLite; so sánh bằng verify, không bao giờ lưu/so sánh plaintext.
 - **Token**: JWT HS256 có thời hạn, gồm hai loại: access token và refresh token.
 - **Access token**: token ngắn hạn dùng để gọi protected route (`/api/hello`, `/api/echo`). Claim `typ="access"`.
 - **Refresh token**: token dài hạn, chỉ dùng để đổi lấy cặp token mới tại `/api/auth/refresh`. Claim `typ="refresh"`, có `jti` riêng.
@@ -13,6 +14,7 @@ Thuật ngữ của project. Chỉ định nghĩa, không chứa chi tiết tri�
 - **Revoke (thu hồi)**: đánh dấu refresh token vô hiệu ngay khi logout; token đã thu hồi bị từ chối cả khi refresh lẫn logout lại.
 - **Revoked token**: refresh token đã bị thu hồi bởi logout — không thể dùng cho bất cứ việc gì.
 - **Stateless access token**: access token không được kiểm tra thu hồi tại server; chỉ có hiệu lực đến khi hết hạn tự nhiên.
+- **Token store**: cặp bảng SQLite `used_jti`/`revoked_jti` lưu jti token đã dùng/đã thu hồi — sống qua restart server.
 - **Claims**: thông tin mang trong token — `sub` (username), `role` (vai trò), `exp` (điểm hết hạn).
 - **Dev secret**: secret JWT tạm dùng khi `JWT_SECRET` chưa đặt; kèm cảnh báo, cấm dùng production.
 - **Smoke test**: chạy thử binary thật qua HTTP theo các case của SPEC, nhằm xác minh server "sống" hoạt động end-to-end.

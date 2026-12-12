@@ -57,7 +57,10 @@ Nguồn sự thật của hành vi hệ thống. Mọi test (integration test + 
 - TTL access: env `TOKEN_TTL_SECS`, mặc định **3600** (1 giờ).
 - TTL refresh: env `REFRESH_TTL_SECS`, mặc định **604800** (7 ngày).
 - `leeway = 0` khi kiểm tra `exp` (đã chốt từ trước).
-- **Used/revoked token store**: hai tập `Mutex<HashSet<jti>>` in-memory — `used` (rotation) và `revoked` (logout). Kiểm tra `revoked` trước `used` để trả đúng thông báo lỗi. Từ chối đến khi server restart. Production phải dùng store bền (Redis/DB).
+- **Token store (bền, SQLite)**: hai bảng `used_jti(jti TEXT PK, used_at INTEGER)` và `revoked_jti(jti TEXT PK, revoked_at INTEGER)` trong cùng file DB. Sống qua restart server.
+  - Kiểm tra `revoked` trước `used` (giữ nguyên thứ tự thông báo lỗi SPEC §2.7/§2.8).
+  - **Bất biến concurrency được giữ nguyên**: thao tác check-and-insert trên một jti phải atomic — dùng `Mutex<()>` chung quanh SQLite transaction (SQLite single-writer; một lock process-wide là đủ cho 1 instance).
+  - Refresh token đã thu hồi KHÔNG được dùng lại để refresh (SPEC §2.8); token đã dùng để refresh cũng không logout được nữa.
 - `role` hiện chưa có route nào tiêu thụ — giữ trong token, chưa enforce.
 
 ## 4. Route `/api/*` không tồn tại
@@ -65,10 +68,12 @@ Nguồn sự thật của hành vi hệ thống. Mọi test (integration test + 
 - `GET|POST /api/<bất kỳ>` không khớp route → **404 JSON** `{"error":"không tìm thấy endpoint /api/..."}` (KHÔNG fallback sang trang HTML).
 - Route không phải `/api` không khớp → fallback static: serve file trong `public/`, không thấy thì trả `public/index.html` (200).
 
-## 5. Đăng nhập demo
+## 5. User & đăng nhập (SQLite)
 
-- User mặc định `admin` / `secret123`, override bằng env `DEMO_USER` / `DEMO_PASS`.
-- Hardcoded trong code — **không phải** xác thực production; production phải dùng DB + hash mật khẩu.
+- User lưu trong SQLite (file `data/app.db`, override bằng env `DATABASE_URL`), bảng `users(username TEXT PK, password_hash TEXT)`.
+- Mật khẩu hash **Argon2** (`argon2` crate, chuẩn PHC: salt ngẫu nhiên nhúng trong hash). Không bao giờ lưu/so sánh plaintext.
+- Seed mặc định khi DB chưa có user: `admin` / `ChaoRust2024!`, override bằng env `ADMIN_USER` / `ADMIN_PASS` (chỉ dùng cho seed lần đầu).
+- Login: tra `users` theo username, verify Argon2; sai/thiếu → `401` `{"error":"sai tên đăng nhập hoặc mật khẩu"}` (một thông báo chung, không lộ user có tồn tại hay không).
 
 ## 6. Cấu hình môi trường
 
@@ -77,9 +82,15 @@ Nguồn sự thật của hành vi hệ thống. Mọi test (integration test + 
 | `PORT` | `3000` | Port bind (0.0.0.0) |
 | `JWT_SECRET` | dev secret + cảnh báo | Secret ký JWT (≥ 16 ký tự) |
 | `TOKEN_TTL_SECS` | `3600` | Thời hạn token (giây) |
-| `DEMO_USER` | `admin` | Username demo |
-| `DEMO_PASS` | `secret123` | Password demo |
+| `ADMIN_USER` | `admin` | Username seed lần đầu |
+| `ADMIN_PASS` | `ChaoRust2024!` | Password seed lần đầu (chỉ áp dụng khi DB chưa có user) |
 | `REFRESH_TTL_SECS` | `604800` | Thời hạn refresh token (giây) |
+| `DATABASE_URL` | `data/app.db` | Đường dẫn file SQLite |
+
+## 6.1. Dữ liệu SQLite
+
+- File tự tạo (kèm thư mục cha) khi server khởi động; schema `CREATE TABLE IF NOT EXISTS`.
+- Ghi log tại stderr khi mở/seed DB thất bại → server panic (fail fast, không chạy mà không có store).
 
 ## 7. Observability
 
