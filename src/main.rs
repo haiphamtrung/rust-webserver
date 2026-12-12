@@ -1,6 +1,6 @@
 use axum::body::Body;
 use axum::{
-    extract::State,
+    extract::{ConnectInfo, State},
     http::{HeaderMap, Request, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
@@ -9,6 +9,7 @@ use axum::{
 };
 use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, Validation};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -97,6 +98,16 @@ impl Db {
             )
             .expect("seed admin thất bại");
         eprintln!("👤 Đã seed user admin vào SQLite (lần chạy đầu).");
+    }
+
+    /// Chạy SQL tuỳ ý — chỉ dùng cho test seed nhanh.
+    #[cfg(test)]
+    fn execute_test(&self, sql: &str, params: &[&dyn rusqlite::ToSql]) {
+        self.conn
+            .lock()
+            .unwrap()
+            .execute(sql, rusqlite::params_from_iter(params))
+            .expect("execute_test thất bại");
     }
 
     /// Verify user/password bằng Argon2 (SPEC §5). Sai/thiếu user cùng 1 thông báo.
@@ -196,6 +207,72 @@ fn verify_password(hash: &str, password: &str) -> bool {
     }
 }
 
+/// Bộ đếm login sai theo IP — sliding window đơn giản (SPEC §5.1).
+/// Mỗi IP giữ {số lần sai, thời điểm lần sai gần nhất}; quá ngưỡng trong cửa sổ
+/// -> chặn (429 + Retry-After), không kiểm tra credential. Login đúng -> xóa bộ đếm.
+#[derive(Default)]
+struct LoginLimiter {
+    /// ip -> (số lần sai trong cửa sổ, unix secs của lần sai gần nhất)
+    fails: HashMap<String, (u32, u64)>,
+    max_fails: u32,
+    window_secs: u64,
+}
+
+impl LoginLimiter {
+    fn new(max_fails: u32, window_secs: u64) -> Self {
+        Self {
+            fails: HashMap::new(),
+            max_fails,
+            window_secs,
+        }
+    }
+
+    /// IP đang bị chặn? Trả về số giây còn phải chờ (>= 1) nếu bị chặn.
+    fn blocked_for(&self, ip: &str) -> Option<u64> {
+        if self.max_fails == 0 {
+            return None; // tắt limiter hoàn toàn (SPEC §5.1)
+        }
+        let (count, last) = self.fails.get(ip)?;
+        if *count < self.max_fails {
+            return None;
+        }
+        let now = now_unix();
+        let elapsed = now.saturating_sub(*last);
+        if elapsed >= self.window_secs {
+            None // cửa sổ trôi qua -> coi như 0 ở lần check kế tiếp
+        } else {
+            Some(self.window_secs - elapsed)
+        }
+    }
+
+    /// Ghi nhận 1 lần đăng nhập sai.
+    /// Trả về `Some(giây còn chờ)` nếu IP đã CHẶN TRƯỚC request này,
+    /// `None` nếu vẫn được thử (kể cả khi lần sai này vừa chạm ngưỡng —
+    /// lần đó vẫn nhận 401 như các lần sai trước, SPEC §5.1 "lần thứ 6 trở đi").
+    fn record_fail(&mut self, ip: &str) -> Option<u64> {
+        // Đã chặn từ trước? (chưa cập nhật bộ đếm)
+        if let Some(retry_after) = self.blocked_for(ip) {
+            return Some(retry_after);
+        }
+        let now = now_unix();
+        let entry = self.fails.entry(ip.to_string()).or_insert((0, now));
+        if now.saturating_sub(entry.1) >= self.window_secs {
+            // cửa sổ mới: reset bộ đếm
+            *entry = (1, now);
+        } else {
+            entry.0 += 1;
+            // mốc cửa sổ tính từ lần sai ĐẦU TIÊN trong chuỗi — không trượt theo
+            // từng lần sai, để Retry-After không bị kéo dài vô hạn.
+        }
+        None
+    }
+
+    /// Đăng nhập thành công -> xóa bộ đếm của IP (SPEC §5.1).
+    fn record_success(&mut self, ip: &str) {
+        self.fails.remove(ip);
+    }
+}
+
 /// Trạng thái toàn cục của server
 #[derive(Clone)]
 struct AppState {
@@ -210,6 +287,8 @@ struct AppState {
     /// tránh race: 1 token được cả refresh VÀ logout cùng thành công (SPEC §2.7).
     /// SQLite single-writer nên một lock process-wide là đủ cho 1 instance.
     jti_lock: Arc<Mutex<()>>,
+    /// Rate limiter cho /api/login theo IP (SPEC §5.1). max_fails <= 0 = tắt.
+    login_limiter: Arc<Mutex<LoginLimiter>>,
 }
 
 impl AppState {
@@ -234,6 +313,14 @@ impl AppState {
 
     /// Như trên nhưng dùng DB có sẵn (test dùng in-memory).
     fn with_db(db: Db, jwt_secret: String, access_ttl: u64, refresh_ttl: u64) -> Self {
+        let max_fails = std::env::var("LOGIN_MAX_FAILS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(5);
+        let window_secs = std::env::var("LOGIN_WINDOW_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(60);
         Self {
             start_time: Instant::now(),
             request_count: Arc::new(AtomicUsize::new(0)),
@@ -242,6 +329,7 @@ impl AppState {
             refresh_ttl_secs: refresh_ttl,
             db,
             jti_lock: Arc::new(Mutex::new(())),
+            login_limiter: Arc::new(Mutex::new(LoginLimiter::new(max_fails, window_secs))),
         }
     }
 }
@@ -349,26 +437,60 @@ fn decode_token(secret: &str, token: &str) -> Result<Claims, jsonwebtoken::error
 }
 
 /// POST /api/login — đăng nhập kiểm tra user qua SQLite (Argon2), trả cặp JWT (SPEC §5).
+/// Kèm rate limiting theo IP (SPEC §5.1): quá ngưỡng sai -> 429 + Retry-After.
 async fn login(
     State(state): State<AppState>,
+    peer: Option<ConnectInfo<SocketAddr>>,
     Json(payload): Json<LoginRequest>,
-) -> Result<Json<TokenPairResponse>, (StatusCode, Json<serde_json::Value>)> {
-    // Verify qua Argon2 trong SQLite; sai/thiếu user cùng 1 thông báo chung
-    if !state.db.verify_user(&payload.username, &payload.password) {
-        return Err((
-            StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({ "error": "sai tên đăng nhập hoặc mật khẩu" })),
-        ));
+) -> Response {
+    let ip = peer
+        .map(|p| p.0.ip().to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+
+    // 1. Check limiter TRƯỚC khi verify credential (SPEC §5.1: không kiểm tra
+    //    user/password trong lúc bị chặn).
+    if let Some(retry_after) = state.login_limiter.lock().unwrap().blocked_for(&ip) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            [("retry-after", retry_after.to_string())],
+            Json(serde_json::json!({
+                "error": format!("quá nhiều lần đăng nhập sai, thử lại sau {retry_after}s")
+            })),
+        )
+            .into_response();
     }
 
-    issue_token_pair(&state, &payload.username)
-        .map(Json)
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": e.to_string() })),
+    // 2. Verify qua Argon2 trong SQLite; sai/thiếu user cùng 1 thông báo chung.
+    //    record_fail trả Some nếu IP đã bị chặn TRƯỚC request này -> 429 ngay.
+    if !state.db.verify_user(&payload.username, &payload.password) {
+        if let Some(secs) = state.login_limiter.lock().unwrap().record_fail(&ip) {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                [("retry-after", secs.to_string())],
+                Json(serde_json::json!({
+                    "error": format!("quá nhiều lần đăng nhập sai, thử lại sau {secs}s")
+                })),
             )
-        })
+                .into_response();
+        }
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "sai tên đăng nhập hoặc mật khẩu" })),
+        )
+            .into_response();
+    }
+
+    // 3. Đăng nhập thành công -> xóa bộ đếm của IP (SPEC §5.1)
+    state.login_limiter.lock().unwrap().record_success(&ip);
+
+    match issue_token_pair(&state, &payload.username) {
+        Ok(pair) => Json(pair).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
 }
 
 #[derive(Deserialize)]
@@ -638,7 +760,13 @@ async fn main() {
     println!("   - GET  /api/hello     -> cần Bearer token");
     println!("   - POST /api/echo      -> cần Bearer token");
 
-    axum::serve(listener, app).await.unwrap();
+    // ConnectInfo<SocketAddr> để login limiter biết IP nguồn (SPEC §5.1)
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
+    .unwrap();
 }
 
 // ---------------------------------------------------------------------------
@@ -1297,5 +1425,150 @@ mod tests {
         call(app.clone(), "GET", "/health", &[], None).await;
         call(app, "GET", "/api/hello", &[], None).await;
         assert_eq!(state.request_count.load(Ordering::Relaxed), before + 2);
+    }
+
+    // --- Rate limiting /api/login (SPEC §5.1) ---------------------------------
+
+    /// State test với limiter tuỳ chỉnh; DB in-memory + seed sẵn admin.
+    fn limited_state(max_fails: u32, window_secs: u64) -> AppState {
+        let state = test_state(3600);
+        {
+            let mut l = state.login_limiter.lock().unwrap();
+            l.max_fails = max_fails;
+            l.window_secs = window_secs;
+        }
+        state.db.execute_test(
+            "INSERT OR REPLACE INTO users (username, password_hash) VALUES (?, ?)",
+            &[&TEST_ADMIN_USER, &crate::hash_password(TEST_ADMIN_PASS)],
+        );
+        state
+    }
+
+    const TEST_IP: &str = "203.0.113.7";
+
+    /// Gọi /api/login kèm ConnectInfo để giả lập IP nguồn.
+    async fn call_login_from(
+        app: Router,
+        ip: &str,
+        body: &str,
+    ) -> (u16, serde_json::Value, Option<String>) {
+        use http_body_util::BodyExt;
+        let peer: SocketAddr = format!("{ip}:54321").parse().unwrap();
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/login")
+            .header("content-type", "application/json")
+            .extension(ConnectInfo(peer))
+            .body(AxumBody::from(body.to_string()))
+            .unwrap();
+        let res = app.oneshot(req).await.unwrap();
+        let status = res.status().as_u16();
+        let retry_after = res
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        let json = serde_json::from_slice(&bytes).unwrap_or(serde_json::json!({}));
+        (status, json, retry_after)
+    }
+
+    #[tokio::test]
+    async fn login_rate_limit_blocks_after_max_fails() {
+        // 5 lần sai trong cửa sổ 60s -> lần 6 trở đi 429 + Retry-After (SPEC §5.1)
+        let app = build_app(limited_state(5, 60));
+        let body = r#"{"username":"admin","password":"wrong"}"#;
+        // 5 lần sai đầu -> 401 (lần chạm ngưỡng vẫn 401, SPEC "lần thứ 6 trở đi")
+        for i in 1..=5 {
+            let (status, _, _) = call_login_from(app.clone(), TEST_IP, body).await;
+            assert_eq!(status, 401, "lần sai thứ {i} phải là 401");
+        }
+        // Lần thứ 6 (đã chặn từ trước) -> 429 + Retry-After
+        let (status, json, retry_after) = call_login_from(app, TEST_IP, body).await;
+        assert_eq!(status, 429);
+        assert!(json["error"]
+            .as_str()
+            .unwrap()
+            .contains("quá nhiều lần đăng nhập sai"));
+        let ra: u64 = retry_after
+            .expect("phải có header Retry-After")
+            .parse()
+            .unwrap();
+        assert!((1..=60).contains(&ra));
+    }
+
+    #[tokio::test]
+    async fn login_rate_limit_blocked_does_not_check_credentials() {
+        // Đang bị chặn: dù password ĐÚNG cũng phải 429, không verify credential
+        let app = build_app(limited_state(3, 60));
+        let wrong = r#"{"username":"admin","password":"wrong"}"#;
+        let ok = format!(r#"{{"username":"{TEST_ADMIN_USER}","password":"{TEST_ADMIN_PASS}"}}"#);
+        for _ in 1..=3 {
+            call_login_from(app.clone(), TEST_IP, wrong).await;
+        }
+        let (status, _, _) = call_login_from(app, TEST_IP, &ok).await;
+        assert_eq!(status, 429);
+    }
+
+    #[tokio::test]
+    async fn login_success_resets_counter() {
+        // Login đúng giữa chừng -> xóa bộ đếm; IP không bị chặn kể cả sau đó
+        let app = build_app(limited_state(3, 60));
+        let wrong = r#"{"username":"admin","password":"wrong"}"#;
+        let ok = format!(r#"{{"username":"{TEST_ADMIN_USER}","password":"{TEST_ADMIN_PASS}"}}"#);
+        call_login_from(app.clone(), TEST_IP, wrong).await; // sai 1
+        call_login_from(app.clone(), TEST_IP, wrong).await; // sai 2
+        let (status, _, _) = call_login_from(app.clone(), TEST_IP, &ok).await;
+        assert_eq!(status, 200, "login đúng giữa chừng phải thành công");
+        // Sau reset: sai 1, sai 2 -> 401; sai 3 chạm ngưỡng nhưng vẫn 401
+        // (chặn từ lần THỨ 4 trở đi — cùng semantics với case đầu)
+        call_login_from(app.clone(), TEST_IP, wrong).await;
+        let (status, _, _) = call_login_from(app.clone(), TEST_IP, wrong).await;
+        assert_eq!(status, 401);
+        let (status, _, _) = call_login_from(app, TEST_IP, wrong).await;
+        assert_eq!(status, 401, "lần chạm ngưỡng sau reset vẫn 401");
+    }
+
+    #[tokio::test]
+    async fn login_rate_limit_is_per_ip() {
+        // IP khác không bị ảnh hưởng bởi IP đang bị chặn
+        let app = build_app(limited_state(2, 60));
+        let wrong = r#"{"username":"admin","password":"wrong"}"#;
+        call_login_from(app.clone(), TEST_IP, wrong).await;
+        call_login_from(app.clone(), TEST_IP, wrong).await;
+        let other = "198.51.100.9";
+        let (status, _, _) = call_login_from(app.clone(), other, wrong).await;
+        assert_eq!(status, 401, "IP khác vẫn được thử bình thường");
+        let (status, _, _) = call_login_from(app, TEST_IP, wrong).await;
+        assert_eq!(status, 429);
+    }
+
+    #[tokio::test]
+    async fn login_window_expiry_resets_counter() {
+        // Hết cửa sổ không có lần sai mới -> bộ đếm coi như 0 (SPEC §5.1).
+        // Window 2s: chạm ngưỡng, chờ hết cửa sổ, lần kế tiếp phải là 401 lại
+        // (không phải 429) vì chuỗi sai cũ đã trôi qua cửa sổ.
+        // Window >= 2s để tránh flaky khi 3 request rơi qua mép giây Unix.
+        let app = build_app(limited_state(2, 2));
+        let wrong = r#"{"username":"admin","password":"wrong"}"#;
+        call_login_from(app.clone(), TEST_IP, wrong).await; // sai 1
+        call_login_from(app.clone(), TEST_IP, wrong).await; // sai 2 -> chạm ngưỡng
+        let (status, _, _) = call_login_from(app.clone(), TEST_IP, wrong).await;
+        assert_eq!(status, 429, "đã chặn");
+        tokio::time::sleep(std::time::Duration::from_millis(2300)).await;
+        let (status, _, _) = call_login_from(app, TEST_IP, wrong).await;
+        assert_eq!(status, 401, "hết cửa sổ -> cho thử lại");
+    }
+
+    #[tokio::test]
+    async fn login_limiter_disabled_by_non_positive_max() {
+        // LOGIN_MAX_FAILS <= 0 tắt limiter (SPEC §5.1) — sai vô hạn vẫn 401
+        let app = build_app(limited_state(0, 60));
+        let wrong = r#"{"username":"admin","password":"wrong"}"#;
+        for _ in 1..=10 {
+            let (status, _, ra) = call_login_from(app.clone(), TEST_IP, wrong).await;
+            assert_eq!(status, 401);
+            assert!(ra.is_none());
+        }
     }
 }

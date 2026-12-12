@@ -75,6 +75,16 @@ Nguồn sự thật của hành vi hệ thống. Mọi test (integration test + 
 - Seed mặc định khi DB chưa có user: `admin` / `ChaoRust2024!`, override bằng env `ADMIN_USER` / `ADMIN_PASS` (chỉ dùng cho seed lần đầu).
 - Login: tra `users` theo username, verify Argon2; sai/thiếu → `401` `{"error":"sai tên đăng nhập hoặc mật khẩu"}` (một thông báo chung, không lộ user có tồn tại hay không).
 
+### 5.1. Rate limiting `/api/login`
+
+- Đếm số lần đăng nhập **sai** theo IP nguồn (per-IP), cửa sổ trượt đơn giản: mỗi IP giữ `{số lần sai, thời điểm lần sai gần nhất}`.
+- Mặc định **5 lần sai** trong cửa sổ **60 giây** → lần thứ 6 trở đi trả `429` JSON `{"error":"quá nhiều lần đăng nhập sai, thử lại sau <n>s"}` (kèm header `Retry-After: <n>`), **không kiểm tra user/password** trong lúc bị chặn.
+- Đăng nhập **thành công** → xóa bộ đếm của IP đó.
+- Hết cửa sổ 60s không có lần sai mới → bộ đếm tự coi như 0 ở lần check kế tiếp.
+- IP lấy từ `ConnectInfo` (axum) — peer address của TCP connection. Sau reverse proxy cần cấu hình forward trước (ghi chú: hiện chưa có proxy header support, trade-off có ý thức).
+- Override bằng env: `LOGIN_MAX_FAILS` (mặc định 5), `LOGIN_WINDOW_SECS` (mặc định 60). Giá trị ≤ 0 tắt limiter (chỉ dùng cho test/dev).
+- Scope: chỉ áp dụng `/api/login`; các endpoint khác không giới hạn (refresh/logout đã có tự nhiên qua token).
+
 ## 6. Cấu hình môi trường
 
 | Env | Mặc định | Ý nghĩa |
@@ -86,6 +96,8 @@ Nguồn sự thật của hành vi hệ thống. Mọi test (integration test + 
 | `ADMIN_PASS` | `ChaoRust2024!` | Password seed lần đầu (chỉ áp dụng khi DB chưa có user) |
 | `REFRESH_TTL_SECS` | `604800` | Thời hạn refresh token (giây) |
 | `DATABASE_URL` | `data/app.db` | Đường dẫn file SQLite |
+| `LOGIN_MAX_FAILS` | `5` | Số lần login sai tối đa trong cửa sổ (≤ 0 = tắt) |
+| `LOGIN_WINDOW_SECS` | `60` | Cửa sổ đếm lần sai (giây) |
 
 ## 6.1. Dữ liệu SQLite
 
@@ -104,12 +116,32 @@ Nguồn sự thật của hành vi hệ thống. Mọi test (integration test + 
 - Không thay đổi hành vi API nào ở §1–§7; front-end chỉ là consumer.
 - Yêu cầu UX tối thiểu (theo quy tắc ưu tiên CRITICAL/HIGH): label gắn với input, lỗi hiện gần field, button disabled + spinner khi đang gọi API, focus ring rõ, target ≥ 44px, tương phản ≥ 4.5:1, tôn trọng `prefers-reduced-motion`, responsive mobile-first.
 
-## 8. Nghĩa vụ verification
+## 8. Remote, CI thật và badge
+
+### 8.1 Remote
+- Remote chuẩn: `origin = https://github.com/haiphamtrung/rust-webserver.git`.
+- Nhánh làm việc: `main`; push trực tiếp, chưa dùng branch bảo vệ (repo cá nhân).
+- Môi trường dev hiện tại proxy chặn `github.com` (curl/git đều không tới được) → push thực hiện bằng `scripts/setup-remote.sh` trên máy có mạng; script idempotent, chạy lại an toàn.
+- Secret không được nhúng vào remote URL hay commit.
+
+### 8.2 CI thật
+- Workflow `ci.yml` chạy trên GitHub Actions mỗi push/PR tới `main` và `release/**`:
+  - job `check`: fmt → clippy → test → verify.sh (tuân thủ §8 nghĩa vụ verification);
+  - job `build`: `cargo build --release`, đóng gói tarball kèm `public/`, upload artifact (không dùng secret nên không cần cấu hình gì thêm).
+- E2E Playwright chưa vào CI (cần trình duyệt + server; giữ chạy local theo README).
+
+### 8.3 Badge README
+- Khi repo đã push: badge CI phải là badge thật
+  `https://github.com/haiphamtrung/rust-webserver/actions/workflows/ci.yml/badge.svg`.
+- Badge placeholder (`CI-pending-remote`) chỉ được dùng trước khi có remote hoạt động; README kèm comment hướng dẫn thay.
+
+## 9. Nghĩa vụ verification
 
 - **Lưới chính**: integration tests trong `cargo test` (tests/), chạy in-process qua `build_app()` — không phụ thuộc port/process thật.
 - **Smoke test**: `./verify.sh` — build, chạy binary thật, test qua HTTP, in bảng ✔/✘ từng case, **exit code ≠ 0 nếu bất kỳ case fail**.
 - Test token hết hạn: tự tạo token có `exp` quá khứ bằng cùng secret — không sleep, không phụ thuộc đồng hồ.
 - Smoke test front-end: `GET /` phải trả trang chứa form đăng nhập (`id="login-form"`).
+- Rate limit: sau N lần login sai liên tiếp từ cùng IP phải nhận `429` + `Retry-After`; login đúng giữa chừng phải reset bộ đếm.
 - **CI** (`.github/workflows/ci.yml`): mỗi push/PR chạy 2 job:
   - `check`: 4 bước fail-fast: `cargo fmt --check` → `cargo clippy --all-targets -- -D warnings` → `cargo test` → `./verify.sh`.
   - `build`: `cargo build --release` → upload binary `rust-webserver` vào artifact GitHub Actions (tên `rust-webserver-linux-x86_64`, kèm SHA ngắn của commit). Yêu cầu tối thiểu với contributor: không được push code làm hỏng bất kỳ bước nào. Toolchain: stable (rust-toolchain.toml).

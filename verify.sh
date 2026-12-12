@@ -63,7 +63,7 @@ code=$(curl -s -o /dev/null -w "%{http_code}" "$BASE/")
 html=$(curl -s "$BASE/")
 echo "$html" | grep -q 'id="login-form"' && echo "$html" | grep -q 'id="refresh-btn"'; check "GET / -> API console (login-form + refresh-btn)" $?
 
-# 3. POST /api/login sai mật khẩu -> 401
+# 3. POST /api/login sai mật khẩu -> 401 (lần sai 1/5 trong cửa sổ 60s — SPEC §5.1)
 code=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$BASE/api/login" -H "Content-Type: application/json" -d '{"username":"admin","password":"wrong"}')
 [ "$code" = "401" ]; check "POST /api/login sai mật khẩu -> 401" $?
 
@@ -158,8 +158,26 @@ echo "$body" | grep -q "sai loại token"; check "refresh token gọi protected 
 code=$(curl -s -o /dev/null -w "%{http_code}" "$BASE/health")
 [ "$code" = "200" ]; check "GET /health vẫn public sau mọi test" $?
 
-# 17. Concurrency (SPEC §2.7): 8 request refresh song song cùng 1 token,
-#     login lại để lấy token tươi, đếm kết quả — đúng 1 thành công, 7 còn lại 401
+# 16b. Rate limiting /api/login (SPEC §5.1): tổng cộng >= 5 lần sai từ
+#      127.0.0.1 trong cửa sổ 60s -> lần kế tiếp phải 429 + Retry-After.
+#      Case 3 đã góp 1 lần sai; gửi thêm 5 lần sai nữa (tổng 6 >= ngưỡng 5),
+#      gửi TUẦN TỰ để thứ tự xác định.
+for i in $(seq 1 5); do
+  curl -s -o /dev/null -X POST "$BASE/api/login" \
+    -H "Content-Type: application/json" -d '{"username":"admin","password":"sai-lien-tuc"}'
+done
+hdr=$(curl -s -D - -o /dev/null -X POST "$BASE/api/login" -H "Content-Type: application/json" -d '{"username":"admin","password":"sai-lien-tuc"}')
+echo "$hdr" | grep -q "^HTTP/1.1 429"; check ">=5 lần login sai -> lần kế tiếp 429" $?
+RA=$(echo "$hdr" | grep -i '^retry-after:' | tr -d '\r' | awk '{print $2}')
+[ -n "$RA" ] && [ "$RA" -ge 1 ] 2>/dev/null; check "429 kèm header Retry-After >= 1" $?
+# Login đúng khi đang bị chặn vẫn 429 (không verify credential — SPEC §5.1)
+code=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$BASE/api/login" -H "Content-Type: application/json" -d '{"username":"admin","password":"ChaoRust2024!"}')
+[ "$code" = "429" ]; check "login ĐÚNG khi đang bị chặn -> vẫn 429" $?
+
+# 17. Concurrency (SPEC §2.7): 8 request refresh song song cùng 1 token.
+#     Lưu ý: case 16b vừa làm 127.0.0.1 bị chặn login — chờ hết Retry-After
+#     rồi mới login lại lấy token tươi cho case này.
+sleep "${RA:-60}"
 PAIR=$(curl -s -X POST "$BASE/api/login" -H "Content-Type: application/json" -d '{"username":"admin","password":"ChaoRust2024!"}')
 RACE_RT=$(echo "$PAIR" | python3 -c 'import sys,json; print(json.load(sys.stdin)["refresh_token"])')
 RESULTS=$(for i in $(seq 1 8); do

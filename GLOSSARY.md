@@ -15,6 +15,8 @@ Thuật ngữ của project. Chỉ định nghĩa, không chứa chi tiết tri�
 - **Revoked token**: refresh token đã bị thu hồi bởi logout — không thể dùng cho bất cứ việc gì.
 - **Stateless access token**: access token không được kiểm tra thu hồi tại server; chỉ có hiệu lực đến khi hết hạn tự nhiên.
 - **Token store**: cặp bảng SQLite `used_jti`/`revoked_jti` lưu jti token đã dùng/đã thu hồi — sống qua restart server.
+- **Login limiter**: bộ đếm số lần đăng nhập sai theo IP trong cửa sổ thời gian; vượt ngưỡng trả 429 thay vì kiểm tra credential.
+- **429 (Too Many Requests)**: mã trả về khi IP bị giới hạn tốc độ bởi login limiter, kèm `Retry-After`.
 - **Claims**: thông tin mang trong token — `sub` (username), `role` (vai trò), `exp` (điểm hết hạn).
 - **Dev secret**: secret JWT tạm dùng khi `JWT_SECRET` chưa đặt; kèm cảnh báo, cấm dùng production.
 - **Smoke test**: chạy thử binary thật qua HTTP theo các case của SPEC, nhằm xác minh server "sống" hoạt động end-to-end.
