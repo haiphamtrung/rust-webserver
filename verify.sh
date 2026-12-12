@@ -57,9 +57,11 @@ echo "=== Smoke tests (theo SPEC.md) ==="
 body=$(curl -s "$BASE/health")
 echo "$body" | grep -q '"status":"ok"'; check "GET /health -> 200 status:ok" $?
 
-# 2. GET / trang chủ tĩnh
+# 2. GET / trang chủ tĩnh (SPEC §7.1: phải là API console có form đăng nhập)
 code=$(curl -s -o /dev/null -w "%{http_code}" "$BASE/")
 [ "$code" = "200" ]; check "GET / -> 200 (static index.html)" $?
+html=$(curl -s "$BASE/")
+echo "$html" | grep -q 'id="login-form"' && echo "$html" | grep -q 'id="refresh-btn"'; check "GET / -> API console (login-form + refresh-btn)" $?
 
 # 3. POST /api/login sai mật khẩu -> 401
 code=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$BASE/api/login" -H "Content-Type: application/json" -d '{"username":"admin","password":"wrong"}')

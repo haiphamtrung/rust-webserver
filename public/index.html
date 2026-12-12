@@ -3,71 +3,310 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Rust Webserver 🦀</title>
+  <title>Rust Webserver API Console 🦀</title>
   <style>
+    :root {
+      --bg: #10141f;
+      --surface: #1a2032;
+      --surface-2: #232b42;
+      --border: #35405e;
+      --text: #e8ecf5;        /* contrast > 12:1 trên bg */
+      --text-dim: #a3adc7;    /* contrast > 5.5:1 trên surface */
+      --accent: #f0a35e;      /* cam rust, contrast > 6:1 trên dark */
+      --accent-press: #d98a45;
+      --on-accent: #1a1206;
+      --ok: #6fd39a;
+      --err: #f28b82;
+      --radius: 10px;
+      --space: 16px;
+    }
+    @media (prefers-reduced-motion: no-preference) {
+      * { transition: background-color .15s ease, border-color .15s ease; }
+    }
     * { margin: 0; padding: 0; box-sizing: border-box; }
     body {
-      font-family: system-ui, sans-serif;
-      background: linear-gradient(135deg, #1a1a2e 0%, #16213e 100%);
-      color: #eee;
+      font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+      font-size: 16px;
+      line-height: 1.5;
+      background: var(--bg);
+      color: var(--text);
       min-height: 100vh;
-      display: flex;
-      align-items: center;
-      justify-content: center;
     }
+    main { max-width: 720px; margin: 0 auto; padding: calc(var(--space) * 2) var(--space); }
+    h1 { font-size: 1.5rem; margin-bottom: 4px; }
+    .sub { color: var(--text-dim); margin-bottom: calc(var(--space) * 1.5); }
+
     .card {
-      background: rgba(255,255,255,0.05);
-      border: 1px solid rgba(255,255,255,0.1);
-      border-radius: 16px;
-      padding: 40px;
-      max-width: 560px;
-      width: 90%;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: var(--space);
+      margin-bottom: var(--space);
     }
-    h1 { font-size: 1.8rem; margin-bottom: 8px; }
-    p.sub { color: #aaa; margin-bottom: 24px; }
-    .endpoints { list-style: none; margin-bottom: 24px; }
-    .endpoints li { padding: 8px 0; border-bottom: 1px solid rgba(255,255,255,0.08); }
-    code {
-      background: rgba(255,255,255,0.1);
-      padding: 2px 8px;
-      border-radius: 6px;
-      font-size: 0.9rem;
-    }
-    button {
-      background: #e53e3e;
-      color: #fff;
-      border: none;
-      padding: 10px 20px;
-      border-radius: 8px;
-      cursor: pointer;
+    .card h2 { font-size: 1.05rem; margin-bottom: 12px; }
+
+    label { display: block; font-weight: 600; margin-bottom: 6px; }
+    .field { margin-bottom: var(--space); }
+    input[type="text"], input[type="password"] {
+      width: 100%;
+      min-height: 44px;            /* touch target tối thiểu */
+      padding: 10px 12px;
       font-size: 1rem;
+      color: var(--text);
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
     }
-    button:hover { background: #c53030; }
-    #result { margin-top: 16px; color: #68d391; min-height: 24px; }
+    input:focus-visible, button:focus-visible {
+      outline: 3px solid var(--accent);   /* focus ring rõ 3px */
+      outline-offset: 2px;
+    }
+    .field-error {
+      color: var(--err);
+      font-size: 0.9rem;
+      margin-top: 6px;
+      min-height: 1.4em;
+    }
+
+    button {
+      min-height: 44px;
+      min-width: 44px;
+      padding: 10px 20px;
+      font-size: 1rem;
+      font-weight: 600;
+      border: none;
+      border-radius: 8px;
+      background: var(--accent);
+      color: var(--on-accent);
+      cursor: pointer;
+      touch-action: manipulation;
+    }
+    button:hover { background: var(--accent-press); }
+    button:active { transform: translateY(1px); }
+    button:disabled { opacity: .55; cursor: not-allowed; }
+    button.secondary {
+      background: var(--surface-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+    }
+    .btn-row { display: flex; flex-wrap: wrap; gap: 12px; }
+
+    .status { font-size: .9rem; margin-top: 8px; min-height: 1.4em; }
+    .status.ok { color: var(--ok); }
+    .status.err { color: var(--err); }
+
+    .token-box {
+      font-family: ui-monospace, monospace;
+      font-size: .8rem;
+      word-break: break-all;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+      margin-top: 8px;
+    }
+
+    #log { list-style: none; }
+    #log li {
+      padding: 8px 0;
+      border-bottom: 1px solid var(--border);
+      font-size: .92rem;
+    }
+    #log li:last-child { border-bottom: none; }
+    .log-ok::before { content: "✔ "; color: var(--ok); }
+    .log-err::before { content: "✘ "; color: var(--err); }
+
+    .hidden { display: none; }
+    @media (max-width: 480px) {
+      .btn-row { flex-direction: column; }
+      .btn-row button { width: 100%; }
+    }
   </style>
 </head>
 <body>
-  <div class="card">
-    <h1>🦀 Rust Webserver</h1>
-    <p class="sub">Chạy với axum + tokio</p>
-    <ul class="endpoints">
-      <li><code>GET /health</code> — health check</li>
-      <li><code>GET /api/hello</code> — lời chào</li>
-      <li><code>POST /api/echo</code> — echo JSON</li>
-    </ul>
-    <button onclick="pingHello()">Thử gọi /api/hello</button>
-    <div id="result"></div>
-  </div>
-  <script>
-    async function pingHello() {
-      const res = await fetch('/api/hello');
-      const data = await res.json();
-      document.getElementById('result').textContent = data.message;
+<main>
+  <h1>🦀 Rust Webserver — API Console</h1>
+  <p class="sub" id="health-status">Đang kiểm tra server…</p>
+
+  <!-- Đăng nhập -->
+  <section class="card" id="login-card">
+    <h2>Đăng nhập</h2>
+    <form id="login-form" novalidate>
+      <div class="field">
+        <label for="username">Tên đăng nhập</label>
+        <input type="text" id="username" name="username" autocomplete="username" required>
+      </div>
+      <div class="field">
+        <label for="password">Mật khẩu</label>
+        <input type="password" id="password" name="password" autocomplete="current-password" required>
+        <p class="field-error" id="login-error" role="alert"></p>
+      </div>
+      <button type="submit" id="login-btn">Đăng nhập</button>
+    </form>
+  </section>
+
+  <!-- Vùng đã đăng nhập -->
+  <section class="card hidden" id="session-card" aria-labelledby="session-title">
+    <h2 id="session-title">Phiên đăng nhập</h2>
+    <p class="status" id="session-info"></p>
+    <div class="token-box" id="token-preview" aria-label="Access token"></div>
+    <div class="btn-row" style="margin-top: 16px;">
+      <button type="button" id="hello-btn">Gọi /api/hello</button>
+      <button type="button" class="secondary" id="echo-btn">Gọi /api/echo</button>
+      <button type="button" class="secondary" id="refresh-btn">Refresh token</button>
+      <button type="button" class="secondary" id="logout-btn">Logout</button>
+    </div>
+    <p class="status" id="session-status" role="status"></p>
+  </section>
+
+  <!-- Log tương tác -->
+  <section class="card" aria-labelledby="log-title">
+    <h2 id="log-title">Log tương tác</h2>
+    <ul id="log" aria-live="polite"></ul>
+  </section>
+</main>
+
+<script>
+(function () {
+  "use strict";
+  // Token chỉ giữ trong bộ nhớ trang (không localStorage) — SPEC §7.1
+  let accessToken = null;
+  let refreshToken = null;
+
+  const $ = (id) => document.getElementById(id);
+
+  function log(msg, ok) {
+    const li = document.createElement("li");
+    li.className = ok ? "log-ok" : "log-err";
+    li.textContent = new Date().toLocaleTimeString() + " — " + msg;
+    const list = $("log");
+    list.prepend(li);
+    while (list.children.length > 20) list.lastChild.remove();
+  }
+
+  // ---- HTTP helper với loading state trên button ----
+  async function api(path, opts = {}, btn = null) {
+    if (btn) { btn.disabled = true; btn.dataset.label = btn.textContent; btn.textContent = "Đang gọi…"; }
+    try {
+      const headers = Object.assign({ "Content-Type": "application/json" }, opts.headers || {});
+      if (accessToken) headers["Authorization"] = "Bearer " + accessToken;
+      const res = await fetch(path, Object.assign({}, opts, { headers }));
+      const body = await res.json().catch(() => ({}));
+      return { ok: res.ok, status: res.status, body };
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = btn.dataset.label; }
     }
-    // Hiện uptime ngay khi tải trang
-    fetch('/health').then(r => r.json()).then(d => {
-      document.querySelector('.sub').textContent += ` — uptime: ${d.uptime_secs}s`;
-    });
-  </script>
+  }
+
+  // Decode payload JWT (chỉ để hiển thị sub/exp — không dùng cho xác thực)
+  function decodeJwt(token) {
+    try {
+      const payload = token.split(".")[1];
+      return JSON.parse(atob(payload.replace(/-/g, "+").replace(/_/g, "/")));
+    } catch { return null; }
+  }
+
+  function setSession(pair) {
+    accessToken = pair.access_token;
+    refreshToken = pair.refresh_token;
+    const claims = decodeJwt(accessToken) || {};
+    $("login-card").classList.add("hidden");
+    $("session-card").classList.remove("hidden");
+    $("session-info").textContent = "Đăng nhập: " + (claims.sub || "?") + " · access token hết hạn sau " + pair.access_expires_in + "s";
+    $("token-preview").textContent = accessToken;
+    $("session-status").textContent = "";
+  }
+
+  function clearSession(msg) {
+    accessToken = null;
+    refreshToken = null;
+    $("session-card").classList.add("hidden");
+    $("login-card").classList.remove("hidden");
+    $("token-preview").textContent = "";
+    if (msg) log(msg, false);
+  }
+
+  // ---- Login ----
+  $("login-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const err = $("login-error");
+    err.textContent = "";
+    const username = $("username").value.trim();
+    const password = $("password").value;
+    if (!username || !password) {
+      err.textContent = "Nhập đầy đủ tên đăng nhập và mật khẩu.";
+      $("username").focus();
+      return;
+    }
+    const { ok, status, body } = await api("/api/login", {
+      method: "POST",
+      body: JSON.stringify({ username, password }),
+    }, $("login-btn"));
+    if (ok) {
+      setSession(body);
+      log("Đăng nhập thành công (" + username + ")", true);
+      $("password").value = "";
+    } else {
+      // lỗi hiện ngay gần field (SPEC quick-reference §8)
+      err.textContent = (body && body.error) || "Đăng nhập thất bại (HTTP " + status + ").";
+      log("Đăng nhập thất bại: " + (body && body.error), false);
+      $("password").focus();
+      $("password").select();
+    }
+  });
+
+  // ---- Hello ----
+  $("hello-btn").addEventListener("click", async () => {
+    const { ok, body } = await api("/api/hello", {}, $("hello-btn"));
+    if (ok) { log("hello: " + body.message, true); $("session-status").textContent = body.message; }
+    else { log("hello lỗi: " + (body.error || "?"), false); $("session-status").textContent = body.error || "Lỗi " ; }
+  });
+
+  // ---- Echo ----
+  $("echo-btn").addEventListener("click", async () => {
+    const { ok, body } = await api("/api/echo", {
+      method: "POST",
+      body: JSON.stringify({ message: "xin chào từ UI" }),
+    }, $("echo-btn"));
+    if (ok) { log("echo: " + body.echo + " @ " + body.received_at_unix, true); $("session-status").textContent = "Echo OK"; }
+    else { log("echo lỗi: " + (body.error || "?"), false); }
+  });
+
+  // ---- Refresh (rotation) ----
+  $("refresh-btn").addEventListener("click", async () => {
+    if (!refreshToken) { clearSession("Phiên hết — đăng nhập lại."); return; }
+    const { ok, body } = await api("/api/auth/refresh", {
+      method: "POST",
+      body: JSON.stringify({ refresh_token: refreshToken }),
+    }, $("refresh-btn"));
+    if (ok) { setSession(body); log("Refresh token: cặp token mới đã cấp", true); }
+    else {
+      log("Refresh thất bại: " + (body.error || "?"), false);
+      if (String(body.error || "").includes("thu hồi") || String(body.error || "").includes("sử dụng")) {
+        clearSession("Refresh token đã chết — đăng nhập lại.");
+      }
+    }
+  });
+
+  // ---- Logout ----
+  $("logout-btn").addEventListener("click", async () => {
+    if (!refreshToken) { clearSession(); return; }
+    const { ok, body } = await api("/api/auth/logout", {
+      method: "POST",
+      body: JSON.stringify({ refresh_token: refreshToken }),
+    }, $("logout-btn"));
+    if (ok) { clearSession(); log("Đăng xuất: token đã thu hồi (" + (body.status || "ok") + ")", true); }
+    else { log("Logout lỗi: " + (body.error || "?"), false); }
+  });
+
+  // ---- Health ----
+  (async () => {
+    const { ok, body } = await api("/health");
+    $("health-status").textContent = ok
+      ? "Server OK — uptime " + body.uptime_secs + "s · " + body.request_count + " request"
+      : "Không kết nối được server.";
+  })();
+})();
+</script>
 </body>
 </html>

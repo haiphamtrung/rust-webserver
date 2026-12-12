@@ -97,11 +97,19 @@ Nguồn sự thật của hành vi hệ thống. Mọi test (integration test + 
 - Mọi request được đếm (`request_count` trong `/health`).
 - Mọi request được log qua `TraceLayer`. CORS mở hoàn toàn (`CorsLayer::permissive`).
 
+## 7.1. Front-end (public/)
+
+- Trang chủ `public/index.html` là **bảng điều khiển API** (vanilla HTML/CSS/JS, không build step), gọi cùng origin.
+- Chức năng: form đăng nhập (lưu token trong bộ nhớ trang, KHÔNG localStorage), hiển thị token + hạn (decode payload phía client), nút Hello/Echo/Refresh/Logout, log tương tác (aria-live).
+- Không thay đổi hành vi API nào ở §1–§7; front-end chỉ là consumer.
+- Yêu cầu UX tối thiểu (theo quy tắc ưu tiên CRITICAL/HIGH): label gắn với input, lỗi hiện gần field, button disabled + spinner khi đang gọi API, focus ring rõ, target ≥ 44px, tương phản ≥ 4.5:1, tôn trọng `prefers-reduced-motion`, responsive mobile-first.
+
 ## 8. Nghĩa vụ verification
 
 - **Lưới chính**: integration tests trong `cargo test` (tests/), chạy in-process qua `build_app()` — không phụ thuộc port/process thật.
 - **Smoke test**: `./verify.sh` — build, chạy binary thật, test qua HTTP, in bảng ✔/✘ từng case, **exit code ≠ 0 nếu bất kỳ case fail**.
 - Test token hết hạn: tự tạo token có `exp` quá khứ bằng cùng secret — không sleep, không phụ thuộc đồng hồ.
+- Smoke test front-end: `GET /` phải trả trang chứa form đăng nhập (`id="login-form"`).
 - **CI** (`.github/workflows/ci.yml`): mỗi push/PR chạy 2 job:
   - `check`: 4 bước fail-fast: `cargo fmt --check` → `cargo clippy --all-targets -- -D warnings` → `cargo test` → `./verify.sh`.
   - `build`: `cargo build --release` → upload binary `rust-webserver` vào artifact GitHub Actions (tên `rust-webserver-linux-x86_64`, kèm SHA ngắn của commit). Yêu cầu tối thiểu với contributor: không được push code làm hỏng bất kỳ bước nào. Toolchain: stable (rust-toolchain.toml).
