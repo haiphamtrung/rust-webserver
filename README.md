@@ -166,7 +166,8 @@ cargo fmt --check && cargo clippy --all-targets -- -D warnings
 
 - [SPEC.md](SPEC.md) — nguồn sự thật về hành vi hệ thống (đọc trước khi sửa code)
 - [GLOSSARY.md](GLOSSARY.md) — thuật ngữ domain
-- CI (`.github/workflows/ci.yml`): job `check` (fmt → clippy → test → verify.sh) + job `build` (release binary → artifact `rust-webserver-linux-x86_64`). E2E chưa vào CI (cần bước cài playwright trên runner).
+- CI (`.github/workflows/ci.yml`): job `check` (fmt → clippy → test → verify.sh) + job `build` matrix ubuntu/windows (release binary → artifact `rust-webserver-linux-x86_64.tar.gz` / `rust-webserver-windows-x86_64.zip`); chạy cả khi push tag `v*`.
+- Binary Windows: tải `rust-webserver-windows-x86_64.zip` từ [Release v0.1.0](https://github.com/haiphamtrung/rust-webserver/releases/tag/v0.1.0), giải nén, chạy `rust-webserver.exe` rồi mở http://localhost:3000.
 
 ## Lưu ý production
 
