@@ -125,7 +125,7 @@ Nguồn sự thật của hành vi hệ thống. Mọi test (integration test + 
 - Secret không được nhúng vào remote URL lưu trong repo hay commit.
 
 ### 8.2 CI thật
-- Workflow `ci.yml` chạy trên GitHub Actions mỗi push/PR tới `main` và `release/**`:
+- Workflow `ci.yml` chạy trên GitHub Actions mỗi push/PR tới `main`, và mỗi tag `v*` (build release artifact):
   - job `check`: fmt → clippy → test → verify.sh (tuân thủ §8 nghĩa vụ verification);
   - job `build`: `cargo build --release`, đóng gói tarball kèm `public/`, upload artifact (không dùng secret nên không cần cấu hình gì thêm).
 - E2E Playwright chưa vào CI (cần trình duyệt + server; giữ chạy local theo README).
@@ -134,6 +134,13 @@ Nguồn sự thật của hành vi hệ thống. Mọi test (integration test + 
 - Khi repo đã push: badge CI phải là badge thật
   `https://github.com/haiphamtrung/rust-webserver/actions/workflows/ci.yml/badge.svg`.
 - Badge placeholder (`CI-pending-remote`) chỉ được dùng trước khi có remote hoạt động; README kèm comment hướng dẫn thay.
+
+### 8.4 Release
+- Version ứng dụng lấy từ `Cargo.toml` (`rust-webserver`), hiện tại `0.1.0`.
+- Phát hành phiên bản = tạo tag annotated `v<major>.<minor>.<patch>` trên commit của `main` (ví dụ `v0.1.0`) + GitHub Release cùng tên tag, mô tả release notes (highlights từ CHANGELOG).
+- `ci.yml` chạy khi push tag `v*` (job `build` đóng gói `rust-webserver-linux-x86_64.tar.gz`); tarball của run tag được đính kèm vào GitHub Release qua API `POST /repos/<owner>/<repo>/releases/<id>/assets` (PAT quyền `Contents: Read and write`).
+- `CHANGELOG.md` được cập nhật liên tục: mỗi release có mục riêng theo chuẩn Keep a Changelog, phiên bản chưa phát hành nằm ở đầu.
+- Không phát hành lại tag đã có; hotfix = bump version + tag mới.
 
 ## 9. Nghĩa vụ verification
 
