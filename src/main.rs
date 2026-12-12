@@ -752,7 +752,15 @@ async fn main() {
     let app = build_app(state);
 
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
-    let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+    let listener = match tokio::net::TcpListener::bind(addr).await {
+        Ok(l) => l,
+        Err(e) => {
+            // SPEC §6: port bận → thông báo thân thiện, không panic
+            eprintln!("❌ Không bind được cổng {port}: {e}");
+            eprintln!("   Kiểm tra tiến trình đang dùng cổng hoặc chạy với PORT=<port-khác>, vd: PORT=3001 ./rust-webserver");
+            std::process::exit(1);
+        }
+    };
     println!("🦀 Rust webserver đang chạy tại http://localhost:{}", port);
     println!("   - GET  /              -> trang chủ (static)");
     println!("   - GET  /health        -> health check (JSON, không cần auth)");

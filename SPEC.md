@@ -99,6 +99,8 @@ Nguồn sự thật của hành vi hệ thống. Mọi test (integration test + 
 | `LOGIN_MAX_FAILS` | `5` | Số lần login sai tối đa trong cửa sổ (≤ 0 = tắt) |
 | `LOGIN_WINDOW_SECS` | `60` | Cửa sổ đếm lần sai (giây) |
 
+Khi bind port thất bại (vd port đã chiếm), server in thông báo thân thiện kèm gợi ý `PORT=<port-khác>` rồi thoát với exit code 1 (không panic).
+
 ## 6.1. Dữ liệu SQLite
 
 - File tự tạo (kèm thư mục cha) khi server khởi động; schema `CREATE TABLE IF NOT EXISTS`.
