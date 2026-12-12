@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: fmt + clippy + test + verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain (stable + rustfmt + clippy)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-
+
+      # 1. Format — fail sớm, rẻ nhất
+      - name: cargo fmt --check
+        run: cargo fmt --check
+
+      # 2. Lint — mọi warning là error
+      - name: cargo clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      # 3. Integration tests (lưới chính, theo SPEC §8)
+      - name: cargo test
+        run: cargo test
+
+      # 4. Smoke test end-to-end trên binary thật (verify.sh, exit code chuẩn)
+      - name: verify.sh
+        run: ./verify.sh
