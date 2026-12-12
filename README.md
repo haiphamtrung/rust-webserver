@@ -2,10 +2,7 @@
 
 Webserver nhỏ gọn viết bằng [Rust](https://www.rust-lang.org/) + [axum](https://github.com/tokio-rs/axum) + [tokio](https://github.com/tokio-rs/tokio), kèm **API console** web (vanilla JS) để tương tác trực tiếp. JWT auth với refresh token rotation + logout/revoke, user & token store bền trong SQLite.
 
-[![CI](https://img.shields.io/badge/CI-pending%20remote-blue)](#tài-liệu)
-<!-- Sau khi push lên GitHub, thay badge trên bằng:
-[![CI](https://github.com/<OWNER>/<REPO>/actions/workflows/ci.yml/badge.svg)](https://github.com/<OWNER>/<REPO>/actions/workflows/ci.yml)
--->
+[![CI](https://github.com/haiphamtrung/rust-webserver/actions/workflows/ci.yml/badge.svg)](https://github.com/haiphamtrung/rust-webserver/actions/workflows/ci.yml)
 
 ## Tính năng
 

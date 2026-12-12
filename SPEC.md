@@ -121,8 +121,8 @@ Nguồn sự thật của hành vi hệ thống. Mọi test (integration test + 
 ### 8.1 Remote
 - Remote chuẩn: `origin = https://github.com/haiphamtrung/rust-webserver.git`.
 - Nhánh làm việc: `main`; push trực tiếp, chưa dùng branch bảo vệ (repo cá nhân).
-- Môi trường dev hiện tại proxy chặn `github.com` (curl/git đều không tới được) → push thực hiện bằng `scripts/setup-remote.sh` trên máy có mạng; script idempotent, chạy lại an toàn.
-- Secret không được nhúng vào remote URL hay commit.
+- Push qua HTTPS dùng fine-grained PAT truyền thẳng vào URL (`https://x-access-token:<PAT>@github.com/...`) — không lưu vào `.git/config`, không commit. PAT cần quyền `Contents: Read and write` và `Workflows: Read and write` (file `ci.yml` nằm trong `.github/workflows/`).
+- Secret không được nhúng vào remote URL lưu trong repo hay commit.
 
 ### 8.2 CI thật
 - Workflow `ci.yml` chạy trên GitHub Actions mỗi push/PR tới `main` và `release/**`:
