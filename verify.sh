@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+# verify.sh — smoke test end-to-end theo SPEC.md
+# Chạy: ./verify.sh  (exit code 0 nếu tất cả pass, khác 0 nếu có fail)
+set -u
+cd "$(dirname "$0")"
+
+# Tìm cargo kể cả khi không có trong PATH
+if ! command -v cargo > /dev/null 2>&1; then
+  [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
+fi
+command -v cargo > /dev/null 2>&1 || { echo "✘ không tìm thấy cargo"; exit 1; }
+
+PORT="${PORT:-3100}"                     # port riêng để không đụng server đang chạy
+BASE="http://localhost:$PORT"
+export PORT
+export JWT_SECRET="${JWT_SECRET:-smoke-test-secret-0123456789}"
+export DEMO_USER=admin DEMO_PASS=secret123
+
+PASS=0; FAIL=0
+SERVER_PID=""
+
+cleanup() { [ -n "$SERVER_PID" ] && kill "$SERVER_PID" 2>/dev/null; wait "$SERVER_PID" 2>/dev/null; }
+trap cleanup EXIT
+
+# --- check helper: PASS/FAIL theo điều kiện ---
+check() { # check "<tên case>" <điều kiện: 0=true>
+  local name="$1"; local ok="$2"
+  if [ "$ok" = "0" ]; then
+    printf '✔ %-55s\n' "$name"; PASS=$((PASS+1))
+  else
+    printf '✘ %-55s\n' "$name"; FAIL=$((FAIL+1))
+  fi
+}
+
+echo "=== Build ==="
+if ! cargo build -q 2> /tmp/verify_build.log; then
+  echo "✘ build thất bại:"; cat /tmp/verify_build.log; exit 1
+fi
+
+echo "=== Start server (port $PORT) ==="
+./target/debug/rust-webserver > /tmp/verify_server.log 2>&1 &
+SERVER_PID=$!
+for i in $(seq 1 30); do
+  curl -sf "$BASE/health" > /dev/null 2>&1 && break
+  sleep 0.2
+done
+if ! curl -sf "$BASE/health" > /dev/null 2>&1; then
+  echo "✘ server không khởi động được — xem /tmp/verify_server.log"; exit 1
+fi
+
+echo
+echo "=== Smoke tests (theo SPEC.md) ==="
+
+# 1. GET /health public
+body=$(curl -s "$BASE/health")
+echo "$body" | grep -q '"status":"ok"'; check "GET /health -> 200 status:ok" $?
+
+# 2. GET / trang chủ tĩnh
+code=$(curl -s -o /dev/null -w "%{http_code}" "$BASE/")
+[ "$code" = "200" ]; check "GET / -> 200 (static index.html)" $?
+
+# 3. POST /api/login sai mật khẩu -> 401
+code=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$BASE/api/login" -H "Content-Type: application/json" -d '{"username":"admin","password":"wrong"}')
+[ "$code" = "401" ]; check "POST /api/login sai mật khẩu -> 401" $?
+
+# 4. POST /api/login đúng -> token
+resp=$(curl -s -X POST "$BASE/api/login" -H "Content-Type: application/json" -d '{"username":"admin","password":"secret123"}')
+TOKEN=$(echo "$resp" | python3 -c 'import sys,json; print(json.load(sys.stdin).get("token",""))')
+[ -n "$TOKEN" ]; check "POST /api/login đúng -> nhận JWT" $?
+
+# 5. Protected không token -> 401
+body=$(curl -s "$BASE/api/hello")
+echo "$body" | grep -q "thiếu header"; check "GET /api/hello không token -> 401 + error" $?
+
+# 6. Protected token giả -> 401
+code=$(curl -s -o /dev/null -w "%{http_code}" "$BASE/api/hello" -H "Authorization: Bearer fake.token.here")
+[ "$code" = "401" ]; check "GET /api/hello token giả -> 401" $?
+
+# 7. Protected token hết hạn -> 401 (tự tạo token exp quá khứ)
+EXPIRED=$(python3 - "$JWT_SECRET" <<'PYEOF'
+import sys, json, hmac, hashlib, base64, time
+secret = sys.argv[1].encode()
+def b64(d): return base64.urlsafe_b64encode(d).rstrip(b"=")
+header = b64(json.dumps({"alg":"HS256","typ":"JWT"}).encode())
+claims = b64(json.dumps({"sub":"admin","role":"user","exp":int(time.time())-60}).encode())
+sig = b64(hmac.new(secret, header+b"."+claims, hashlib.sha256).digest())
+print((header+b"."+claims+b"."+sig).decode())
+PYEOF
+)
+body=$(curl -s "$BASE/api/hello" -H "Authorization: Bearer $EXPIRED")
+echo "$body" | grep -q "hết hạn\|không hợp lệ"; check "GET /api/hello token hết hạn -> 401" $?
+
+# 8. Protected token hợp lệ -> 200 + username
+body=$(curl -s "$BASE/api/hello" -H "Authorization: Bearer $TOKEN")
+echo "$body" | grep -q "Xin chào admin"; check "GET /api/hello token hợp lệ -> 200 + tên user" $?
+
+# 9. POST /api/echo với token
+body=$(curl -s -X POST "$BASE/api/echo" -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d '{"message":"hello"}')
+echo "$body" | grep -q '"echo":"hello"'; check "POST /api/echo token hợp lệ -> echo đúng" $?
+
+# 10. /api/* lạ -> 404 JSON (SPEC §4)
+code=$(curl -s -o /dev/null -w "%{http_code}" "$BASE/api/khong-ton-tai")
+[ "$code" = "404" ]; check "GET /api/* lạ -> 404 JSON" $?
+
+# 11. Route không phải /api lạ -> fallback HTML 200
+code=$(curl -s -o /dev/null -w "%{http_code}" "$BASE/trang-chu-bat-ky")
+[ "$code" = "200" ]; check "GET route lạ (non-API) -> fallback 200" $?
+
+# 12. /health không đòi token sau tất cả request trên
+code=$(curl -s -o /dev/null -w "%{http_code}" "$BASE/health")
+[ "$code" = "200" ]; check "GET /health vẫn public sau mọi test" $?
+
+echo
+echo "================================"
+echo "KẾT QUẢ: $PASS pass, $FAIL fail / $((PASS+FAIL)) case"
+echo "================================"
+[ "$FAIL" -eq 0 ] && echo "✅ VERIFY OK" || { echo "❌ VERIFY FAIL"; exit 1; }
