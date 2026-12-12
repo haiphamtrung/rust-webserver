@@ -48,8 +48,19 @@ jobs:
         run: ./verify.sh
 
   build:
-    name: build release + upload artifact
-    runs-on: ubuntu-latest
+    name: build release (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        include:
+          - os: ubuntu-latest
+            target_dir: rust-webserver-linux-x86_64
+            archive: rust-webserver-linux-x86_64.tar.gz
+          - os: windows-latest
+            target_dir: rust-webserver-windows-x86_64
+            archive: rust-webserver-windows-x86_64.zip
     steps:
       - uses: actions/checkout@v4
 
@@ -70,18 +81,27 @@ jobs:
       - name: cargo build --release
         run: cargo build --release
 
-      # Đóng gói binary + public/ thành tarball để artifact gọn và chạy được ngay
-      - name: Package artifact
+      # Đóng gói binary + public/ để artifact chạy được ngay
+      - name: Package artifact (tar.gz)
+        if: matrix.os == 'ubuntu-latest'
         run: |
-          mkdir -p dist/rust-webserver-linux-x86_64
-          cp target/release/rust-webserver dist/rust-webserver-linux-x86_64/
-          cp -r public dist/rust-webserver-linux-x86_64/
-          tar -czf rust-webserver-linux-x86_64.tar.gz -C dist rust-webserver-linux-x86_64
-          echo "SHAShort=$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
+          mkdir -p dist/${{ matrix.target_dir }}
+          cp target/release/rust-webserver dist/${{ matrix.target_dir }}/
+          cp -r public dist/${{ matrix.target_dir }}/
+          tar -czf ${{ matrix.archive }} -C dist ${{ matrix.target_dir }}
+
+      - name: Package artifact (zip)
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/${{ matrix.target_dir }} | Out-Null
+          Copy-Item target/release/rust-webserver.exe dist/${{ matrix.target_dir }}/
+          Copy-Item -Recurse public dist/${{ matrix.target_dir }}/public
+          Compress-Archive -Path dist/${{ matrix.target_dir }} -DestinationPath ${{ matrix.archive }}
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: rust-webserver-linux-x86_64
-          path: rust-webserver-linux-x86_64.tar.gz
+          name: ${{ matrix.target_dir }}
+          path: ${{ matrix.archive }}
           if-no-files-found: error

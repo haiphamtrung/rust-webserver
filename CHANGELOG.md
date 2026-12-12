@@ -13,7 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - API console tại `/`: đăng nhập, hello/echo/refresh/logout, log tương tác (vanilla JS, không localStorage).
 - Static files + SPA fallback; 404 JSON cho `/api/*` lạ.
 - Rate limiting `/api/login`: 5 lần sai/60s mỗi IP → 429 + `Retry-After` (SPEC §5.1); cấu hình qua `LOGIN_MAX_FAILS`/`LOGIN_WINDOW_SECS` (≤0 tắt).
-- CI GitHub Actions (`ci.yml`): fmt + clippy + test + verify.sh; build release tarball kèm artifact; chạy cả khi push tag `v*`.
+- CI GitHub Actions (`ci.yml`): fmt + clippy + test + verify.sh; build release matrix ubuntu + windows (tarball/zip kèm artifact); chạy cả khi push tag `v*`.
 - `scripts/setup-remote.sh` idempotent cho máy không cấu hình remote.
 
 ### Security

@@ -138,7 +138,8 @@ Nguồn sự thật của hành vi hệ thống. Mọi test (integration test + 
 ### 8.4 Release
 - Version ứng dụng lấy từ `Cargo.toml` (`rust-webserver`), hiện tại `0.1.0`.
 - Phát hành phiên bản = tạo tag annotated `v<major>.<minor>.<patch>` trên commit của `main` (ví dụ `v0.1.0`) + GitHub Release cùng tên tag, mô tả release notes (highlights từ CHANGELOG).
-- `ci.yml` chạy khi push tag `v*` (job `build` đóng gói `rust-webserver-linux-x86_64.tar.gz`); tarball của run tag được đính kèm vào GitHub Release qua API `POST /repos/<owner>/<repo>/releases/<id>/assets` (PAT quyền `Contents: Read and write`).
+- `ci.yml` chạy khi push tag `v*` (job `build` là matrix `ubuntu-latest` + `windows-latest`, đóng gói `rust-webserver-linux-x86_64.tar.gz` / `rust-webserver-windows-x86_64.zip`); artifact của run tag được đính kèm vào GitHub Release qua API `POST /repos/<owner>/<repo>/releases/<id>/assets` (PAT quyền `Contents: Read and write`).
+- Binary chỉ dùng tokio/axum thuần (không syscall Unix-specific) nên build được trên Windows; `verify.sh` là bash chỉ chạy trên Linux/runner ubuntu.
 - `CHANGELOG.md` được cập nhật liên tục: mỗi release có mục riêng theo chuẩn Keep a Changelog, phiên bản chưa phát hành nằm ở đầu.
 - Không phát hành lại tag đã có; hotfix = bump version + tag mới.
 
