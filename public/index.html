@@ -186,6 +186,11 @@
     </form>
     <p class="field-error" id="cmd-error" role="alert"></p>
     <ul id="cmd-list" aria-live="polite" style="list-style:none;"></ul>
+    <div id="chart-box" class="hidden" style="margin-top:12px;">
+      <p style="margin:0 0 6px;"><strong id="chart-title">Đồ thị telemetry</strong></p>
+      <canvas id="telemetry-chart" width="640" height="220" style="width:100%; max-width:640px; background:rgba(255,255,255,0.04); border:1px solid var(--border); border-radius:8px;"></canvas>
+      <p class="status" id="chart-status" role="status"></p>
+    </div>
     <div class="btn-row" style="margin-top:12px;">
       <button type="button" class="secondary" id="devices-refresh-btn">Làm mới danh sách</button>
     </div>
@@ -367,6 +372,9 @@
       const stateBtn = document.createElement("button");
       stateBtn.type = "button"; stateBtn.className = "secondary"; stateBtn.textContent = "State";
       stateBtn.addEventListener("click", () => showDeviceState(d.id));
+      const chartBtn = document.createElement("button");
+      chartBtn.type = "button"; chartBtn.className = "secondary"; chartBtn.textContent = "Đồ thị";
+      chartBtn.addEventListener("click", () => showDeviceChart(d.id, d.name));
       const rotBtn = document.createElement("button");
       rotBtn.type = "button"; rotBtn.className = "secondary"; rotBtn.textContent = "Rotate token";
       rotBtn.addEventListener("click", async () => {
@@ -384,7 +392,7 @@
         const { ok: r3, body: b3 } = await api("/api/admin/devices/" + d.id, { method: "DELETE" });
         if (r3) { loadDevices(); } else { $("device-status").textContent = b3.error || "Xoá lỗi."; }
       });
-      btns.appendChild(stateBtn); btns.appendChild(rotBtn); btns.appendChild(delBtn);
+      btns.appendChild(stateBtn); btns.appendChild(chartBtn); btns.appendChild(rotBtn); btns.appendChild(delBtn);
       li.appendChild(btns);
       list.appendChild(li);
     }
@@ -408,6 +416,99 @@
     const text = entries.length === 0 ? "(chưa có dữ liệu)"
       : entries.map((e) => e.key + " = " + e.value + " (" + new Date(e.updated_at * 1000).toLocaleTimeString() + ")").join(", ");
     $("device-status").textContent = "State #" + id + ": " + text;
+  }
+
+  const CHART_COLORS = ["#4fc3f7", "#81c784", "#ffb74d", "#e57373", "#ba68c8", "#fff176"];
+
+  async function showDeviceChart(id, name) {
+    const box = $("chart-box");
+    box.classList.remove("hidden");
+    $("chart-title").textContent = "Đồ thị telemetry — " + name;
+    $("chart-status").textContent = "Đang tải...";
+    const { ok, body } = await api("/api/admin/devices/" + id + "/history?limit=500");
+    if (!ok) {
+      $("chart-status").textContent = body.error || "Không tải được history.";
+      return;
+    }
+    const points = body.points || [];
+    if (points.length === 0) {
+      $("chart-status").textContent = "(chưa có dữ liệu telemetry)";
+      drawChart([], []);
+      return;
+    }
+    // Nhóm theo key, mỗi key một polyline
+    const byKey = new Map();
+    for (const p of points) {
+      if (!byKey.has(p.key)) byKey.set(p.key, []);
+      byKey.get(p.key).push(p);
+    }
+    const keys = Array.from(byKey.keys());
+    const series = keys.map((k) => {
+      const pts = byKey.get(k).slice().sort((a, b) => a.ts - b.ts);
+      return { key: k, pts };
+    });
+    $("chart-status").textContent = points.length + " điểm, " + keys.length + " key";
+    drawChart(series, keys);
+  }
+
+  function drawChart(series, keys) {
+    const canvas = $("telemetry-chart");
+    const ctx = canvas.getContext("2d");
+    const W = canvas.width, H = canvas.height;
+    const pad = 34;
+    ctx.clearRect(0, 0, W, H);
+    if (series.length === 0 || series.every((s) => s.pts.length === 0)) {
+      ctx.fillStyle = "#888";
+      ctx.font = "14px sans-serif";
+      ctx.fillText("(không có dữ liệu)", W / 2 - 60, H / 2);
+      return;
+    }
+    // Xác định range ts + value
+    let tMin = Infinity, tMax = -Infinity, vMin = Infinity, vMax = -Infinity;
+    for (const s of series) {
+      for (const p of s.pts) {
+        if (p.ts < tMin) tMin = p.ts;
+        if (p.ts > tMax) tMax = p.ts;
+        if (p.value < vMin) vMin = p.value;
+        if (p.value > vMax) vMax = p.value;
+      }
+    }
+    if (tMin === tMax) { tMin -= 1; tMax += 1; }
+    if (vMin === vMax) { vMin -= 1; vMax += 1; }
+    const plotW = W - pad * 2, plotH = H - pad * 2;
+    const xOf = (t) => pad + ((t - tMin) / (tMax - tMin)) * plotW;
+    const yOf = (v) => H - pad - ((v - vMin) / (vMax - vMin)) * plotH;
+    // Trục
+    ctx.strokeStyle = "#555";
+    ctx.beginPath();
+    ctx.moveTo(pad, pad / 2);
+    ctx.lineTo(pad, H - pad);
+    ctx.lineTo(W - pad / 2, H - pad);
+    ctx.stroke();
+    // Nhãn giá trị (min/max)
+    ctx.fillStyle = "#aaa";
+    ctx.font = "10px sans-serif";
+    ctx.fillText(vMax.toFixed(1), 2, yOf(vMax) + 4);
+    ctx.fillText(vMin.toFixed(1), 2, yOf(vMin) + 4);
+    // Nhãn thời gian
+    ctx.fillText(new Date(tMin * 1000).toLocaleTimeString(), pad, H - pad + 14);
+    ctx.fillText(new Date(tMax * 1000).toLocaleTimeString(), W - pad - 60, H - pad + 14);
+    // Polyline từng key
+    series.forEach((s, i) => {
+      if (s.pts.length === 0) return;
+      ctx.strokeStyle = CHART_COLORS[i % CHART_COLORS.length];
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      s.pts.forEach((p, j) => {
+        const x = xOf(p.ts), y = yOf(p.value);
+        if (j === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      });
+      ctx.stroke();
+      // Chú giải key cuối polyline
+      const last = s.pts[s.pts.length - 1];
+      ctx.fillStyle = CHART_COLORS[i % CHART_COLORS.length];
+      ctx.fillText(s.key, xOf(last.ts) + 4, yOf(last.value) + 4);
+    });
   }
 
   $("device-form").addEventListener("submit", async (e) => {

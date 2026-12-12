@@ -1,6 +1,6 @@
 use axum::body::Body;
 use axum::{
-    extract::{ConnectInfo, Path, State},
+    extract::{ConnectInfo, Path, Query, State},
     http::{HeaderMap, Request, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
@@ -318,6 +318,64 @@ impl Db {
             })
         })?;
         rows.collect()
+    }
+
+    /// Device có tồn tại không (SPEC §10).
+    fn device_exists(&self, id: i64) -> rusqlite::Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM devices WHERE id = ?1",
+            rusqlite::params![id],
+            |r| r.get(0),
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Lịch sử telemetry của 1 device, mới nhất trước, tối đa `limit` điểm (SPEC §15 Phase 3).
+    fn list_telemetry(
+        &self,
+        device_id: i64,
+        limit: u32,
+        key: Option<&str>,
+    ) -> rusqlite::Result<Vec<TelemetryPoint>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = match key {
+            Some(_) => conn.prepare(
+                "SELECT ts, key, value FROM device_telemetry
+                 WHERE device_id = ?1 AND key = ?2 ORDER BY ts DESC LIMIT ?3",
+            )?,
+            None => conn.prepare(
+                "SELECT ts, key, value FROM device_telemetry
+                 WHERE device_id = ?1 ORDER BY ts DESC LIMIT ?2",
+            )?,
+        };
+        let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<TelemetryPoint> {
+            Ok(TelemetryPoint {
+                ts: r.get(0)?,
+                key: r.get(1)?,
+                value: r.get(2)?,
+            })
+        };
+        let rows = match key {
+            Some(k) => stmt.query_map(rusqlite::params![device_id, k, limit as i64], map_row)?,
+            None => stmt.query_map(rusqlite::params![device_id, limit as i64], map_row)?,
+        };
+        rows.collect()
+    }
+
+    /// Purge telemetry quá hạn retention (SPEC §14). Trả về số dòng đã xoá.
+    /// `retention_secs <= 0` = tắt purge.
+    fn purge_telemetry(&self, retention_secs: u64) -> rusqlite::Result<u64> {
+        if retention_secs == 0 {
+            return Ok(0);
+        }
+        let cutoff = now_unix().saturating_sub(retention_secs) as i64;
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute(
+            "DELETE FROM device_telemetry WHERE ts < ?1",
+            rusqlite::params![cutoff],
+        )?;
+        Ok(n as u64)
     }
 
     /// Tìm device theo token (hash SHA-256). Token sai/đã xoá → None (SPEC §10).
@@ -1044,6 +1102,14 @@ fn device_offline_secs() -> u64 {
         .unwrap_or(60)
 }
 
+/// Thời hạn giữ telemetry giây, từ env TELEMETRY_RETENTION_SECS (SPEC §14). 0 = tắt purge.
+fn telemetry_retention_secs() -> u64 {
+    std::env::var("TELEMETRY_RETENTION_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(2592000)
+}
+
 /// Serialize DeviceRow + online thành JSON cho API.
 fn device_json(d: &DeviceRow) -> serde_json::Value {
     serde_json::json!({
@@ -1244,6 +1310,13 @@ fn command_ttl_secs() -> u64 {
 }
 
 /// Serialize CommandRow thành JSON (params parse lại từ TEXT).
+/// Một điểm telemetry trong history (SPEC §15 Phase 3).
+struct TelemetryPoint {
+    ts: i64,
+    key: String,
+    value: f64,
+}
+
 fn command_json(c: &CommandRow) -> serde_json::Value {
     serde_json::json!({
         "id": c.id,
@@ -1320,6 +1393,57 @@ async fn admin_list_commands(
             "commands": commands.iter().map(command_json).collect::<Vec<_>>(),
         })),
         Err(e) => Json(serde_json::json!({ "error": e.to_string() })),
+    }
+}
+
+/// GET /api/admin/devices/:id/history?key=&limit= — telemetry history cho đồ thị (SPEC §15 Phase 3).
+/// Device không tồn tại -> 404. `key` lọc theo tên sensor; mặc định trả mọi key.
+async fn admin_device_history(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Query(q): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    match state.db.device_exists(id) {
+        Ok(true) => {}
+        Ok(false) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": format!("không tìm thấy device {id}") })),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+                .into_response();
+        }
+    }
+    let limit: u32 = q
+        .get("limit")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(500)
+        .clamp(1, 5000);
+    let key_filter = q.get("key").cloned();
+    match state.db.list_telemetry(id, limit, key_filter.as_deref()) {
+        Ok(rows) => {
+            let points: Vec<serde_json::Value> = rows
+                .into_iter()
+                .map(|p| serde_json::json!({ "ts": p.ts, "key": p.key, "value": p.value }))
+                .collect();
+            Json(serde_json::json!({
+                "device_id": id,
+                "count": points.len(),
+                "points": points,
+            }))
+            .into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
     }
 }
 
@@ -1452,6 +1576,7 @@ fn build_app(state: AppState) -> Router {
             "/devices/:id/commands",
             get(admin_list_commands).post(admin_create_command),
         )
+        .route("/devices/:id/history", get(admin_device_history))
         .route("/devices/:id/rotate-token", post(admin_rotate_token))
         .route(
             "/devices/:id",
@@ -1498,6 +1623,26 @@ async fn main() {
         .unwrap_or(3000);
 
     let state = AppState::new();
+
+    // Purge telemetry quá hạn theo TELEMETRY_RETENTION_SECS (SPEC §14). Chu kỳ 1 giờ.
+    // Retention = 0 nghĩa là tắt purge hẳn.
+    let retention = telemetry_retention_secs();
+    if retention > 0 {
+        let purge_db = state.db.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(3600));
+            ticker.tick().await; // bỏ qua tick đầu (vừa mới purge lúc khởi động ko cần)
+            loop {
+                ticker.tick().await;
+                match purge_db.purge_telemetry(retention) {
+                    Ok(n) if n > 0 => println!("🧹 Đã purge {n} điểm telemetry quá hạn retention."),
+                    Ok(_) => {}
+                    Err(e) => eprintln!("⚠️ Purge telemetry lỗi: {e}"),
+                }
+            }
+        });
+    }
+
     let app = build_app(state);
 
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
@@ -2968,6 +3113,141 @@ mod tests {
         )
         .await;
         assert_eq!(status, 404);
+    }
+
+    /// Telemetry history qua API: đúng thứ tự mới nhất trước, filter key, limit, 404 device lạ.
+    #[tokio::test]
+    async fn device_history_returns_points_newest_first() {
+        let state = test_state(3600);
+        let app = build_app(state.clone());
+        let jwt = auth_jwt(&state);
+        let (id, token) = create_test_device(&app, &jwt, "hist-01").await;
+
+        // 3 điểm temp + humidity, ts tăng dần
+        let base = now_unix();
+        for (i, (k, v)) in [("temp", 20.0_f64), ("humidity", 50.0), ("temp", 21.5)]
+            .iter()
+            .enumerate()
+        {
+            let body = serde_json::json!({
+                "ts": base + i as u64,
+                "values": { *k: *v }
+            });
+            let (status, _) = call(
+                app.clone(),
+                "POST",
+                "/api/device/telemetry",
+                &[
+                    ("x-device-token", &token),
+                    ("content-type", "application/json"),
+                ],
+                Some(&serde_json::to_string(&body).unwrap()),
+            )
+            .await;
+            assert_eq!(status, 200);
+        }
+
+        // Không filter: 3 points, mới nhất trước
+        let (status, body) = call(
+            app.clone(),
+            "GET",
+            &format!("/api/admin/devices/{id}/history"),
+            &[("authorization", &format!("Bearer {jwt}"))],
+            None,
+        )
+        .await;
+        assert_eq!(status, 200);
+        let v = &body;
+        assert_eq!(v["count"], 3);
+        let pts = v["points"].as_array().unwrap();
+        assert_eq!(pts[0]["key"], "temp");
+        assert_eq!(pts[0]["value"], serde_json::json!(21.5));
+        assert!(pts[0]["ts"].as_i64().unwrap() > pts[2]["ts"].as_i64().unwrap());
+
+        // Filter key=humidty... humidity: chỉ 1 point
+        let (status, body) = call(
+            app.clone(),
+            "GET",
+            &format!("/api/admin/devices/{id}/history?key=humidity"),
+            &[("authorization", &format!("Bearer {jwt}"))],
+            None,
+        )
+        .await;
+        assert_eq!(status, 200);
+        let v = &body;
+        assert_eq!(v["count"], 1);
+        assert_eq!(v["points"][0]["key"], "humidity");
+
+        // limit=2 -> tối đa 2 point
+        let (status, body) = call(
+            app.clone(),
+            "GET",
+            &format!("/api/admin/devices/{id}/history?limit=2"),
+            &[("authorization", &format!("Bearer {jwt}"))],
+            None,
+        )
+        .await;
+        assert_eq!(status, 200);
+        let v = &body;
+        assert_eq!(v["count"], 2);
+
+        // Device lạ -> 404
+        let (status, _) = call(
+            app.clone(),
+            "GET",
+            "/api/admin/devices/999999/history",
+            &[("authorization", &format!("Bearer {jwt}"))],
+            None,
+        )
+        .await;
+        assert_eq!(status, 404);
+
+        // Không có JWT -> 401
+        let (status, _) = call(
+            app.clone(),
+            "GET",
+            &format!("/api/admin/devices/{id}/history"),
+            &[("content-type", "application/json")],
+            None,
+        )
+        .await;
+        assert_eq!(status, 401);
+    }
+
+    /// Purge retention xoá telemetry quá hạn, giữ lại điểm mới hơn cutoff.
+    #[test]
+    fn purge_telemetry_removes_old_points() {
+        let state = test_state(3600);
+        let now = now_unix();
+        {
+            let conn = state.db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO devices (id, name, token_hash, last_seen_at)
+                 VALUES (1, 'purge-dev', 'x', ?1)",
+                rusqlite::params![now],
+            )
+            .unwrap();
+            for (ts, v) in [
+                (now - 100_000, 1.0_f64),
+                (now - 100_001, 2.0),
+                (now - 10, 3.0),
+            ] {
+                conn.execute(
+                    "INSERT INTO device_telemetry (device_id, key, value, ts, received_at)
+                     VALUES (1, 'temp', ?1, ?2, ?2)",
+                    rusqlite::params![v, ts],
+                )
+                .unwrap();
+            }
+        }
+        // retention 3600s -> 2 điểm cũ quá hạn, 1 điểm mới giữ lại
+        let deleted = state.db.purge_telemetry(3600).unwrap();
+        assert_eq!(deleted, 2);
+        let left = state.db.list_telemetry(1, 100, None).unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].value, 3.0);
+        // retention = 0 -> tắt purge
+        assert_eq!(state.db.purge_telemetry(0).unwrap(), 0);
     }
 
     #[tokio::test]

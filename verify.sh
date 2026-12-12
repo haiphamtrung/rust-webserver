@@ -272,6 +272,24 @@ code=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$BASE/api/admin/devices/9
   -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d '{"action":"x"}')
 [ "$code" = "404" ]; check "gửi command cho device không tồn tại -> 404" $?
 
+# 16e. IoT Phase 3 (SPEC §14–§15): telemetry history (purge retention test bằng unit test).
+#      DEV2 token lấy từ 16d — token còn sống (16c rotate/xoá DEV1, không đụng DEV2).
+DEV2_TELEM=$(curl -s -X POST "$BASE/api/device/telemetry" -H "X-Device-Token: $DEV2_TOKEN" \
+  -H "Content-Type: application/json" -d '{"ts":'"$(date +%s)"',"values":{"temp":21.5,"humidity":55}}')
+echo "$DEV2_TELEM" | grep -q '"status":"accepted"'; check "device gửi telemetry (2 key) -> accepted" $?
+
+body=$(curl -s "$BASE/api/admin/devices/$DEV2_ID/history" -H "Authorization: Bearer $TOKEN")
+N_PTS=$(echo "$body" | python3 -c 'import sys,json; print(json.load(sys.stdin)["count"])')
+[ "$N_PTS" = "2" ]; check "GET /api/admin/devices/{id}/history -> 2 points (temp+humidity)" $?
+
+body=$(curl -s "$BASE/api/admin/devices/$DEV2_ID/history?key=temp" -H "Authorization: Bearer $TOKEN")
+N_K=$(echo "$body" | python3 -c 'import sys,json; print(len(json.load(sys.stdin)["points"]))')
+V0=$(echo "$body" | python3 -c 'import sys,json; print(json.load(sys.stdin)["points"][0]["value"])')
+[ "$N_K" = "1" ] && [ "$V0" = "21.5" ]; check "history?key=temp -> lọc đúng 1 key, value 21.5" $?
+
+code=$(curl -s -o /dev/null -w "%{http_code}" "$BASE/api/admin/devices/999999/history" -H "Authorization: Bearer $TOKEN")
+[ "$code" = "404" ]; check "history device không tồn tại -> 404" $?
+
 # 17. Concurrency (SPEC §2.7): 8 request refresh song song cùng 1 token.
 #     Lưu ý: case 16b vừa làm 127.0.0.1 bị chặn login — chờ hết Retry-After
 #     rồi mới login lại lấy token tươi cho case này.
