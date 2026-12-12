@@ -45,3 +45,42 @@ jobs:
       # 4. Smoke test end-to-end trên binary thật (verify.sh, exit code chuẩn)
       - name: verify.sh
         run: ./verify.sh
+
+  build:
+    name: build release + upload artifact
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-release-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-
+
+      # Build release (LTO + opt-level 3 đã bật trong Cargo.toml)
+      - name: cargo build --release
+        run: cargo build --release
+
+      # Đóng gói binary + public/ thành tarball để artifact gọn và chạy được ngay
+      - name: Package artifact
+        run: |
+          mkdir -p dist/rust-webserver-linux-x86_64
+          cp target/release/rust-webserver dist/rust-webserver-linux-x86_64/
+          cp -r public dist/rust-webserver-linux-x86_64/
+          tar -czf rust-webserver-linux-x86_64.tar.gz -C dist rust-webserver-linux-x86_64
+          echo "SHAShort=$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-webserver-linux-x86_64
+          path: rust-webserver-linux-x86_64.tar.gz
+          if-no-files-found: error

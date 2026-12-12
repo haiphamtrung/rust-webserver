@@ -91,4 +91,7 @@ Nguồn sự thật của hành vi hệ thống. Mọi test (integration test + 
 - **Lưới chính**: integration tests trong `cargo test` (tests/), chạy in-process qua `build_app()` — không phụ thuộc port/process thật.
 - **Smoke test**: `./verify.sh` — build, chạy binary thật, test qua HTTP, in bảng ✔/✘ từng case, **exit code ≠ 0 nếu bất kỳ case fail**.
 - Test token hết hạn: tự tạo token có `exp` quá khứ bằng cùng secret — không sleep, không phụ thuộc đồng hồ.
-- **CI** (`.github/workflows/ci.yml`): mỗi push/PR chạy 4 bước theo thứ tự fail-fast: `cargo fmt --check` → `cargo clippy --all-targets -- -D warnings` → `cargo test` → `./verify.sh`. Yêu cầu tối thiểu với contributor: không được push code làm hỏng bất kỳ bước nào. Toolchain: stable (rust-toolchain.toml).
+- **CI** (`.github/workflows/ci.yml`): mỗi push/PR chạy 2 job:
+  - `check`: 4 bước fail-fast: `cargo fmt --check` → `cargo clippy --all-targets -- -D warnings` → `cargo test` → `./verify.sh`.
+  - `build`: `cargo build --release` → upload binary `rust-webserver` vào artifact GitHub Actions (tên `rust-webserver-linux-x86_64`, kèm SHA ngắn của commit). Yêu cầu tối thiểu với contributor: không được push code làm hỏng bất kỳ bước nào. Toolchain: stable (rust-toolchain.toml).
+- **Docker** (`Dockerfile` + `.dockerignore`): multi-stage — build với `rust:1-slim`, chạy với `debian:slim` (cần libc + thư mục `public/`); non-root user; `PORT` expose 3000; env `JWT_SECRET` bắt buộc đặt khi chạy production (server tự cảnh báo + fallback dev secret). Build: `docker build -t rust-webserver .`; chạy: `docker run -p 3000:3000 -e JWT_SECRET=... rust-webserver`.

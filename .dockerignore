@@ -1,0 +1,10 @@
+target/
+.git/
+.gitignore
+.github/
+Dockerfile
+.dockerignore
+verify.sh
+SPEC.md
+GLOSSARY.md
+rust-toolchain.toml
