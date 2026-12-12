@@ -40,6 +40,8 @@ Nguồn sự thật của hành vi hệ thống. Mọi test (integration test + 
    - Dùng lần 2 → `401` `{"error":"refresh token đã được sử dụng"}`.
    - Refresh token hết hạn → `401` `{"error":"token không hợp lệ hoặc đã hết hạn"}`.
    - Refresh token giả/sai chữ ký → `401` cùng thông báo hết hạn.
+   - **Concurrency**: N request refresh cùng một token gửi song song phải an toàn — đúng **1** request thành công (200), N-1 còn lại `401` "đã được sử dụng". Không được phát hành 2 cặp token cho cùng một jti.
+   - **Cross-endpoint race (refresh vs logout)**: refresh và logout phải chia sẻ một lock chung (`jti_lock`) cho thao tác check-and-insert jti. Kết quả hợp lệ duy nhất: đúng một trong hai thắng — refresh thắng (200, token vào `used`) hoặc logout thắng (200, token vào `revoked`); KHÔNG được cả hai cùng 200. Nếu logout đến sau refresh thắng → `401` "đã được sử dụng".
 8. **Logout / revoke (`POST /api/auth/logout`)** — nhận body `{"refresh_token":"..."}`:
    - Refresh token hợp lệ (chữ ký OK, chưa hết hạn, `typ=refresh`, chưa thu hồi) → `200` `{"status":"logged_out"}`; `jti` được ghi vào danh sách thu hồi, mọi lần dùng token đó về sau (refresh lẫn logout lại) đều bị từ chối.
    - Dùng token đã thu hồi để refresh → `401` `{"error":"refresh token đã bị thu hồi"}`.

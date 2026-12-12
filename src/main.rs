@@ -37,6 +37,9 @@ struct AppState {
     used_refresh_jti: Arc<Mutex<HashSet<String>>>,
     /// jti của các refresh token đã bị thu hồi bởi logout (SPEC §2.8)
     revoked_refresh_jti: Arc<Mutex<HashSet<String>>>,
+    /// Lock chung cho thao tác check-and-insert jti giữa refresh & logout,
+    /// tránh race: 1 token được cả refresh VÀ logout cùng thành công (SPEC §2.7)
+    jti_lock: Arc<Mutex<()>>,
 }
 
 impl AppState {
@@ -69,6 +72,7 @@ impl AppState {
             refresh_ttl_secs: refresh_ttl,
             used_refresh_jti: Arc::new(Mutex::new(HashSet::new())),
             revoked_refresh_jti: Arc::new(Mutex::new(HashSet::new())),
+            jti_lock: Arc::new(Mutex::new(())),
         }
     }
 }
@@ -217,13 +221,19 @@ async fn logout(State(state): State<AppState>, Json(payload): Json<RefreshReques
         return unauthorized("sai loại token, cần refresh token");
     }
 
-    // 3. Ghi jti vào danh sách thu hồi; logout lại token đã thu hồi -> 401
+    // 3. Ghi jti vào danh sách thu hồi; logout lại token đã thu hồi -> 401.
+    //    Cùng lock chung với refresh để tránh cả hai cùng 200 (SPEC §2.7).
     let jti = match claims.jti {
         Some(j) => j,
         None => return unauthorized("refresh token thiếu jti"),
     };
+    let _guard = state.jti_lock.lock().unwrap();
     if state.revoked_refresh_jti.lock().unwrap().contains(&jti) {
         return unauthorized("refresh token đã bị thu hồi");
+    }
+    // Token đã được dùng để refresh -> không logout được nữa
+    if state.used_refresh_jti.lock().unwrap().contains(&jti) {
+        return unauthorized("refresh token đã được sử dụng");
     }
     state.revoked_refresh_jti.lock().unwrap().insert(jti);
 
@@ -249,20 +259,20 @@ async fn refresh(
         return unauthorized("sai loại token, cần refresh token");
     }
 
-    // 3. Kiểm tra revoke (SPEC §2.8) rồi rotation: token đã dùng -> từ chối
+    // 3. Kiểm tra revoke (SPEC §2.8) rồi rotation — check-and-insert trong cùng
+    //    một lock chung để an toàn concurrency (SPEC §2.7): đúng 1 request thắng.
     let jti = match claims.jti {
         Some(j) => j,
         None => return unauthorized("refresh token thiếu jti"),
     };
+    let _guard = state.jti_lock.lock().unwrap();
     if state.revoked_refresh_jti.lock().unwrap().contains(&jti) {
         return unauthorized("refresh token đã bị thu hồi");
     }
-    let mut used = state.used_refresh_jti.lock().unwrap();
-    if used.contains(&jti) {
+    if !state.used_refresh_jti.lock().unwrap().insert(jti.clone()) {
         return unauthorized("refresh token đã được sử dụng");
     }
-    used.insert(jti);
-    drop(used);
+    drop(_guard);
 
     // 4. Phát cặp token mới (SPEC §2.8)
     match issue_token_pair(&state, &claims.sub) {
@@ -723,6 +733,73 @@ mod tests {
     }
 
     // --- Logout / revoke (SPEC §2.8) ---------------------------------------
+
+    // --- Concurrency (SPEC §2.7): race condition trên cùng refresh token ---
+
+    #[tokio::test]
+    async fn concurrent_refresh_same_token_exactly_one_wins() {
+        // N request song song cùng 1 token -> đúng 1 thành công, còn lại 401 đã dùng
+        const N: usize = 16;
+        let rt = refresh_token(TEST_SECRET, 3600, "jti-race-1");
+        let body = format!(r#"{{"refresh_token":"{rt}"}}"#);
+        let state = test_state(3600);
+        let app = build_app(state.clone());
+
+        let mut set = tokio::task::JoinSet::new();
+        for _ in 0..N {
+            let app = app.clone();
+            let body = body.clone();
+            set.spawn(async move {
+                call(app, "POST", "/api/auth/refresh", &json_headers(), Some(&body)).await
+            });
+        }
+
+        let mut ok = 0;
+        let mut used_401 = 0;
+        while let Some(res) = set.join_next().await {
+            let (status, resp) = res.unwrap();
+            match status {
+                200 => ok += 1,
+                401 if resp["error"] == "refresh token đã được sử dụng" => used_401 += 1,
+                other => panic!("kỳ vọng 200/401-đã-dùng, nhận được: {other:?} body={resp}"),
+            }
+        }
+        assert_eq!(ok, 1, "đúng 1 request được refresh");
+        assert_eq!(used_401, N - 1, "còn lại đều 401 đã sử dụng");
+        // store chỉ ghi đúng 1 jti
+        assert_eq!(state.used_refresh_jti.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn concurrent_logout_and_refresh_same_token_are_consistent() {
+        // Logout + refresh song song: không thể cùng thành công một cách vô nghĩa.
+        // Quy ước: refresh thắng -> token vào used set; logout thắng -> token vào revoked set.
+        let rt = refresh_token(TEST_SECRET, 3600, "jti-race-2");
+        let body = format!(r#"{{"refresh_token":"{rt}"}}"#);
+        let state = test_state(3600);
+        let app = build_app(state.clone());
+
+        let r1 = {
+            let app = app.clone();
+            let body = body.clone();
+            tokio::spawn(async move { call(app, "POST", "/api/auth/refresh", &json_headers(), Some(&body)).await })
+        };
+        let r2 = {
+            let app = app.clone();
+            tokio::spawn(async move { call(app, "POST", "/api/auth/logout", &json_headers(), Some(&body)).await })
+        };
+        let (s_refresh, _) = r1.await.unwrap();
+        let (s_logout, _) = r2.await.unwrap();
+
+        let used = state.used_refresh_jti.lock().unwrap().contains("jti-race-2");
+        let revoked = state.revoked_refresh_jti.lock().unwrap().contains("jti-race-2");
+        match (s_refresh, s_logout) {
+            (200, 401) => assert!(used && !revoked, "refresh thắng: token phải ở used set"),
+            (401, 200) => assert!(revoked && !used, "logout thắng: token phải ở revoked set"),
+            (401, 401) => panic!("không thể cả hai cùng 401 — token hợp lệ mà không bên nào xử lý được"),
+            other => panic!("kết quả bất ngờ: refresh={:?} logout={:?}", other.0, other.1),
+        }
+    }
 
     #[tokio::test]
     async fn logout_valid_token_returns_logged_out() {

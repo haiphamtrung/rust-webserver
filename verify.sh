@@ -117,11 +117,14 @@ body=$(curl -s -X POST "$BASE/api/auth/refresh" -H "Content-Type: application/js
 echo "$body" | grep -q "đã được sử dụng"; check "refresh token dùng lần 2 -> 401 rotation" $?
 
 # 13b. Logout rồi dùng token đó để refresh -> 401 đã thu hồi (SPEC §2.8)
-body=$(curl -s -X POST "$BASE/api/auth/logout" -H "Content-Type: application/json" -d "{\"refresh_token\":\"$REFRESH\"}")
+#      Lưu ý: $REFRESH đã bị case 13 dùng (rotation) -> phải login lại lấy token tươi
+PAIR2=$(curl -s -X POST "$BASE/api/login" -H "Content-Type: application/json" -d '{"username":"admin","password":"secret123"}')
+FRESH_RT=$(echo "$PAIR2" | python3 -c 'import sys,json; print(json.load(sys.stdin)["refresh_token"])')
+body=$(curl -s -X POST "$BASE/api/auth/logout" -H "Content-Type: application/json" -d "{\"refresh_token\":\"$FRESH_RT\"}")
 echo "$body" | grep -q '"status":"logged_out"'; check "POST /api/auth/logout -> logged_out" $?
-body=$(curl -s -X POST "$BASE/api/auth/refresh" -H "Content-Type: application/json" -d "{\"refresh_token\":\"$REFRESH\"}")
+body=$(curl -s -X POST "$BASE/api/auth/refresh" -H "Content-Type: application/json" -d "{\"refresh_token\":\"$FRESH_RT\"}")
 echo "$body" | grep -q "đã bị thu hồi"; check "token đã logout dùng refresh -> 401 thu hồi" $?
-body=$(curl -s -X POST "$BASE/api/auth/logout" -H "Content-Type: application/json" -d "{\"refresh_token\":\"$REFRESH\"}")
+body=$(curl -s -X POST "$BASE/api/auth/logout" -H "Content-Type: application/json" -d "{\"refresh_token\":\"$FRESH_RT\"}")
 echo "$body" | grep -q "đã bị thu hồi"; check "logout lại token đã thu hồi -> 401" $?
 
 # 13c. Logout token khác (vẫn sống) vẫn OK — thu hồi không lan man
@@ -150,6 +153,18 @@ echo "$body" | grep -q "sai loại token"; check "refresh token gọi protected 
 # 16. /health không đòi token sau tất cả request trên
 code=$(curl -s -o /dev/null -w "%{http_code}" "$BASE/health")
 [ "$code" = "200" ]; check "GET /health vẫn public sau mọi test" $?
+
+# 17. Concurrency (SPEC §2.7): 8 request refresh song song cùng 1 token,
+#     login lại để lấy token tươi, đếm kết quả — đúng 1 thành công, 7 còn lại 401
+PAIR=$(curl -s -X POST "$BASE/api/login" -H "Content-Type: application/json" -d '{"username":"admin","password":"secret123"}')
+RACE_RT=$(echo "$PAIR" | python3 -c 'import sys,json; print(json.load(sys.stdin)["refresh_token"])')
+RESULTS=$(for i in $(seq 1 8); do
+  curl -s -o /dev/null -w "%{http_code}\n" -X POST "$BASE/api/auth/refresh" \
+    -H "Content-Type: application/json" -d "{\"refresh_token\":\"$RACE_RT\"}" &
+done | sort | uniq -c | awk '{print $2"x"$1}')
+N200=$(echo "$RESULTS" | tr ' ' '\n' | grep -o '^200x[0-9]*' | cut -dx -f2)
+N401=$(echo "$RESULTS" | tr ' ' '\n' | grep -o '^401x[0-9]*' | cut -dx -f2)
+[ "${N200:-0}" = "1" ] && [ "${N401:-0}" = "7" ]; check "8 refresh song song cùng token -> 1 OK, 7x401" $?
 
 echo
 echo "================================"
