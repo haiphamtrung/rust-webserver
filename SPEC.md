@@ -156,3 +156,83 @@ Khi bind port thất bại (vd port đã chiếm), server in thông báo thân t
   - `check`: 4 bước fail-fast: `cargo fmt --check` → `cargo clippy --all-targets -- -D warnings` → `cargo test` → `./verify.sh`.
   - `build`: `cargo build --release` → upload binary `rust-webserver` vào artifact GitHub Actions (tên `rust-webserver-linux-x86_64`, kèm SHA ngắn của commit). Yêu cầu tối thiểu với contributor: không được push code làm hỏng bất kỳ bước nào. Toolchain: stable (rust-toolchain.toml).
 - **Docker** (`Dockerfile` + `.dockerignore`): multi-stage — build với `rust:1-slim`, chạy với `debian:slim` (cần libc + thư mục `public/`); non-root user; `PORT` expose 3000; env `JWT_SECRET` bắt buộc đặt khi chạy production (server tự cảnh báo + fallback dev secret). Build: `docker build -t rust-webserver .`; chạy: `docker run -p 3000:3000 -e JWT_SECRET=... rust-webserver`.
+
+---
+
+# Phần II — Server quản lý IoT (§10–§18)
+
+Lớp IoT bổ sung trên nền §1–§9. Thuật ngữ theo `GLOSSARY.md` (nhóm IoT); lý do kiến trúc theo `docs/adr/`.
+
+## 10. Model thiết bị
+
+- Admin tạo **Device** qua UI (`POST /api/admin/devices`, JWT user): tên duy nhất, ví dụ `cam-bien-nha-ga-01`.
+- Mỗi Device có **Device token** random, hiển thị **một lần duy nhất** lúc tạo/rotate; server chỉ lưu hash SHA-256 (token là secret so sánh equality, không cần KDF như password).
+- Không có provisioning tự đăng ký — device chỉ hoạt động sau khi admin cấp token.
+- Device token scope = chính device đó: không đọc/ghi dữ liệu device khác.
+
+### 10.1. Xoá device & rotate token
+
+- Xoá device (`DELETE /api/admin/devices/{id}`) là **hard cascade**: xoá luôn `device_state`, telemetry history và mọi command của device đó. Không soft-delete.
+- Rotate token (`POST /api/admin/devices/{id}/rotate-token`): cấp token mới (hiển thị một lần) + **thu hồi token cũ ngay lập tức** — request device dùng token cũ bị 401. Token cũ không được restore.
+- Device đã xoá không thể gửi telemetry; token của nó chết theo.
+- Device admin-facing: `GET /api/admin/devices` (danh sách + trạng thái), `GET /api/admin/devices/{id}/state` (device state hiện tại).
+
+## 11. Telemetry (device → server)
+
+- `POST /api/device/telemetry` — header `X-Device-Token`, body JSON:
+
+```json
+{ "ts": 1734000000, "values": { "temp": 27.5, "hum": 80 } }
+```
+
+- `values`: object key → số; key tự do, không cần enum cảm biến.
+- `ts` là thời điểm device đo (Unix giây); server ghi nhận thêm thời điểm nhận.
+- Server cập nhật **Device state** (per-device, giá trị mới nhất từng key) và ghi một hàng **Telemetry history** cho mỗi key.
+- `last_seen` của device cập nhật mỗi lần nhận telemetry hợp lệ.
+- **Bảo vệ đầu vào**: body tối đa **16KB** (vượt → 413); validate schema chặt (ts phải số, values phải object số) → lỗi 400. **Không** rate limit theo device — device token hợp lệ đã là danh tính, tần suất gửi dự đoán được. Login limiter (§5.1) chỉ áp dụng `/api/login`, không đổi.
+- Token thiếu/sai → `401` JSON `{"error":"device token không hợp lệ"}`.
+
+## 12. Command (server → device, polling)
+
+- Admin gửi lệnh: `POST /api/admin/devices/{id}/commands` (JWT user) — body `{ "action": "...", "params": {...} }`.
+- Device poll: `GET /api/device/commands` (X-Device-Token) — nhận danh sách command pending, đánh dấu delivered. Chu kỳ gợi ý trên device: ~10s.
+- Device ack: `POST /api/device/commands/{cmd_id}/ack` — body `{ "ok": true|false, "result": "..." }`.
+- Vòng đời: pending → delivered → acked | failed | expired.
+- Lệnh không được device nhận/ack trước hạn `COMMAND_TTL_SECS` (mặc định 300s) ⇒ expired.
+
+## 13. Trạng thái online/offline
+
+- Device coi là **online** nếu `last_seen` trong `DEVICE_OFFLINE_SECS` (mặc định 60s); ngược lại offline.
+- Trạng thái là derived (tính lúc query) — không có cron, không có sự kiện nền.
+- Phase này chỉ hiển thị trên UI; chưa có alerting (email/Telegram) — để phase sau.
+
+## 14. Lưu trữ & purge
+
+- SQLite (WAL). Bảng mới: `devices` (id, name UNIQUE, token_hash, last_seen_at), `device_telemetry` (device_id, key, value REAL, ts, received_at — history), `device_state` (device_id, key, value, updated_at — PK (device_id,key)), `device_commands` (Phase 2).
+- Purge định kỳ (task nền tokio) xoá `device_telemetry` quá `TELEMETRY_RETENTION_SECS` (mặc định 30 ngày = 2592000). Phase 3.
+
+## 15. UI dashboard (vanilla JS, không build step)
+
+- Trang `/devices`: danh sách device + trạng thái online/offline + last_seen.
+- Chi tiết device: **Device state** hiện tại, đồ thị **Telemetry history** (canvas thuần), form gửi command, nút rotate token, nút xoá device.
+- Màn hình hiển thị token một lần lúc tạo/rotate device (không hiển thị lại được).
+- Phase 1: danh sách + state + tạo/rotate/xoá device. Phase 2: command. Phase 3: đồ thị.
+
+## 16. Nghĩa vụ verification (bổ sung)
+
+- Integration test: CRUD device; telemetry hợp lệ/lỗi schema/body >16KB; token sai → 401; token device cũ sau rotate → 401; xoá device cascade sạch bảng liên quan; command polling + ack + expired (Phase 2).
+- verify.sh: thêm case device gửi telemetry + admin xem state (Phase 1), gửi command + device poll/ack (Phase 2).
+
+## 17. Thứ tự triển khai (tracer-bullet)
+
+1. **Phase 1**: device CRUD + token (hiển thị 1 lần, rotate) + telemetry in + device state + UI tối thiểu (`/devices` xem state). Mỗi bước end-to-end verify được qua verify.sh.
+2. **Phase 2**: command polling + ack (vòng đời pending→delivered→acked/expired).
+3. **Phase 3**: đồ thị telemetry history + purge retention task.
+
+## 18. Cấu hình môi trường (bổ sung)
+
+| Env | Mặc định | Ý nghĩa |
+|---|---|---|
+| `DEVICE_OFFLINE_SECS` | `60` | Ngưỡng coi device offline (không có last_seen trong khoảng này) |
+| `COMMAND_TTL_SECS` | `300` | Hạn command chờ device nhận/ack, quá hạn → expired (Phase 2) |
+| `TELEMETRY_RETENTION_SECS` | `2592000` | Telemetry history giữ 30 ngày rồi purge (Phase 3) |

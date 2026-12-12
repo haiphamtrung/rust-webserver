@@ -22,3 +22,12 @@ Thuật ngữ của project. Chỉ định nghĩa, không chứa chi tiết tri�
 - **Smoke test**: chạy thử binary thật qua HTTP theo các case của SPEC, nhằm xác minh server "sống" hoạt động end-to-end.
 - **Integration test**: test gọi router in-process (không mở port), là lưới kiểm thử chính.
 - **404 endpoint**: hành vi quy định cho `/api/*` không khớp route nào — trả 404 JSON, không rơi về trang HTML.
+
+## IoT
+
+- **Device**: thiết bị IoT kết nối tới server, xác thực bằng **Device token**, gửi **Telemetry** và nhận **Command**.
+- **Device token**: khoá bí mật do admin cấp cho từng **Device**, là danh tính duy nhất của nó khi gọi API — tách bạch với JWT của user.
+- **Telemetry**: dữ liệu cảm biến một **Device** gửi lên tại một thời điểm (giá trị + thời điểm đo).
+- **Command**: lệnh điều khiển server sinh ra, chuyển xuống **Device** để thực thi.
+- **Device state**: giá trị telemetry mới nhất của từng cảm biến thuộc một **Device** — ảnh chụp hiện tại, đối lập với lịch sử.
+- **Telemetry history**: toàn bộ **Telemetry** đã ghi, có thời hạn — nguồn vẽ đồ thị, bị purge theo chu kỳ.

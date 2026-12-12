@@ -1,6 +1,6 @@
 use axum::body::Body;
 use axum::{
-    extract::{ConnectInfo, State},
+    extract::{ConnectInfo, Path, State},
     http::{HeaderMap, Request, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
@@ -64,6 +64,28 @@ impl Db {
             CREATE TABLE IF NOT EXISTS revoked_jti (
                 jti TEXT PRIMARY KEY,
                 revoked_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS devices (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE,
+                token_hash TEXT NOT NULL UNIQUE,
+                last_seen_at INTEGER
+            );
+            CREATE TABLE IF NOT EXISTS device_telemetry (
+                device_id INTEGER NOT NULL,
+                key TEXT NOT NULL,
+                value REAL NOT NULL,
+                ts INTEGER NOT NULL,
+                received_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_telemetry_device_ts
+                ON device_telemetry(device_id, ts);
+            CREATE TABLE IF NOT EXISTS device_state (
+                device_id INTEGER NOT NULL,
+                key TEXT NOT NULL,
+                value REAL NOT NULL,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (device_id, key)
             );",
         )
         .expect("tạo schema SQLite thất bại");
@@ -73,6 +95,146 @@ impl Db {
         };
         db.seed_admin_if_empty();
         db
+    }
+
+    // -----------------------------------------------------------------------
+    // Device (SPEC §10–§11): CRUD, token, telemetry, state
+    // -----------------------------------------------------------------------
+
+    /// Tạo device mới: sinh token random, chỉ lưu hash; trả (id, token plaintext
+    /// một lần duy nhất). Tên trùng → `Err` (caller trả 409).
+    fn create_device(&self, name: &str) -> rusqlite::Result<(i64, String)> {
+        let token = generate_device_token();
+        let hash = hash_device_token(&token);
+        let conn = self.conn.lock().unwrap();
+        let id = conn.execute(
+            "INSERT INTO devices (name, token_hash) VALUES (?1, ?2)",
+            rusqlite::params![name, hash],
+        )?;
+        Ok((id as i64, token))
+    }
+
+    /// Danh sách device kèm trạng thái derived online/offline (SPEC §13).
+    fn list_devices(&self, offline_secs: u64) -> rusqlite::Result<Vec<DeviceRow>> {
+        let now = now_unix() as i64;
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT id, name, last_seen_at FROM devices ORDER BY id")?;
+        let rows = stmt.query_map([], |r| {
+            Ok(DeviceRow {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                last_seen_at: r.get(2)?,
+                online: false,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let mut d: DeviceRow = row?;
+            d.online = match d.last_seen_at {
+                Some(t) => now - t <= offline_secs as i64,
+                None => false,
+            };
+            out.push(d);
+        }
+        Ok(out)
+    }
+
+    /// Rotate token (SPEC §10.1): token mới hiển thị 1 lần, hash cũ bị thay ngay.
+    fn rotate_device_token(&self, id: i64) -> rusqlite::Result<Option<String>> {
+        let token = generate_device_token();
+        let hash = hash_device_token(&token);
+        let n = self.conn.lock().unwrap().execute(
+            "UPDATE devices SET token_hash = ?1 WHERE id = ?2",
+            rusqlite::params![hash, id],
+        )?;
+        if n == 0 {
+            Ok(None)
+        } else {
+            Ok(Some(token))
+        }
+    }
+
+    /// Xoá device — hard cascade: xoá sạch state + telemetry history (SPEC §10.1).
+    fn delete_device(&self, id: i64) -> rusqlite::Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute("DELETE FROM devices WHERE id = ?1", rusqlite::params![id])?;
+        if n == 0 {
+            return Ok(false);
+        }
+        conn.execute(
+            "DELETE FROM device_state WHERE device_id = ?1",
+            rusqlite::params![id],
+        )?;
+        conn.execute(
+            "DELETE FROM device_telemetry WHERE device_id = ?1",
+            rusqlite::params![id],
+        )?;
+        Ok(true)
+    }
+
+    /// Tìm device theo token (hash SHA-256). Token sai/đã xoá → None (SPEC §10).
+    fn device_by_token(&self, token: &str) -> rusqlite::Result<Option<DeviceRow>> {
+        let hash = hash_device_token(token);
+        let row = self.conn.lock().unwrap().query_row(
+            "SELECT id, name, last_seen_at FROM devices WHERE token_hash = ?1",
+            rusqlite::params![hash],
+            |r| {
+                Ok(DeviceRow {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    last_seen_at: r.get(2)?,
+                    online: false,
+                })
+            },
+        );
+        match row {
+            Ok(d) => Ok(Some(d)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Ghi telemetry (SPEC §11): upsert device_state, ghi history, cập nhật last_seen.
+    fn record_telemetry(
+        &self,
+        device_id: i64,
+        ts: i64,
+        values: &serde_json::Map<String, serde_json::Value>,
+    ) -> rusqlite::Result<()> {
+        let now = now_unix() as i64;
+        let conn = self.conn.lock().unwrap();
+        for (key, v) in values {
+            let num = v.as_f64().unwrap_or(f64::NAN);
+            conn.execute(
+                "INSERT INTO device_state (device_id, key, value, updated_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(device_id, key)
+                 DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                rusqlite::params![device_id, key, num, now],
+            )?;
+            conn.execute(
+                "INSERT INTO device_telemetry (device_id, key, value, ts, received_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![device_id, key, num, ts, now],
+            )?;
+        }
+        conn.execute(
+            "UPDATE devices SET last_seen_at = ?1 WHERE id = ?2",
+            rusqlite::params![now, device_id],
+        )?;
+        Ok(())
+    }
+
+    /// Device state hiện tại (SPEC §11): list key/value/updated_at.
+    fn device_state(&self, device_id: i64) -> rusqlite::Result<Vec<(String, f64, i64)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT key, value, updated_at FROM device_state WHERE device_id = ?1 ORDER BY key",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![device_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?;
+        rows.collect()
     }
 
     /// Seed user admin lần đầu khi bảng users còn trống (SPEC §5).
@@ -574,6 +736,35 @@ async fn refresh(State(state): State<AppState>, Json(payload): Json<RefreshReque
     }
 }
 
+/// Một hàng device trả từ DB (SPEC §10). `online` derived lúc query (SPEC §13).
+#[derive(Default)]
+struct DeviceRow {
+    id: i64,
+    name: String,
+    last_seen_at: Option<i64>,
+    online: bool,
+}
+
+/// Sinh device token random 32 byte, mã hex (SPEC §10).
+fn generate_device_token() -> String {
+    use rand::RngCore;
+    let mut bytes = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Hash SHA-256 device token — server chỉ lưu hash (SPEC §10).
+fn hash_device_token(token: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(token.as_bytes());
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 /// Middleware xác thực JWT cho nhóm route /api.
 /// Yêu cầu header: `Authorization: Bearer <token>`. /api/login không cần auth
 /// (route đó đã được tách riêng trong `public_routes`).
@@ -676,6 +867,212 @@ async fn api_echo(Json(payload): Json<EchoRequest>) -> Json<EchoResponse> {
     })
 }
 
+// ---------------------------------------------------------------------------
+// IoT handlers (SPEC §10–§13, Phase 1)
+// ---------------------------------------------------------------------------
+
+/// Giới hạn body telemetry: 16KB (SPEC §11).
+const MAX_TELEMETRY_BODY: usize = 16 * 1024;
+
+/// Ngưỡng online/offline giây, từ env DEVICE_OFFLINE_SECS (SPEC §13).
+fn device_offline_secs() -> u64 {
+    std::env::var("DEVICE_OFFLINE_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(60)
+}
+
+/// Serialize DeviceRow + online thành JSON cho API.
+fn device_json(d: &DeviceRow) -> serde_json::Value {
+    serde_json::json!({
+        "id": d.id,
+        "name": d.name,
+        "online": d.online,
+        "last_seen_at": d.last_seen_at,
+    })
+}
+
+#[derive(Deserialize)]
+struct CreateDeviceRequest {
+    name: String,
+}
+
+/// POST /api/admin/devices — tạo device, token hiển thị MỘT lần (SPEC §10).
+async fn admin_create_device(
+    State(state): State<AppState>,
+    Json(payload): Json<CreateDeviceRequest>,
+) -> Response {
+    let name = payload.name.trim();
+    if name.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "name không được rỗng" })),
+        )
+            .into_response();
+    }
+    match state.db.create_device(name) {
+        Ok((id, token)) => (
+            StatusCode::CREATED,
+            Json(serde_json::json!({
+                "id": id,
+                "name": name,
+                "token": token,
+                "note": "token chỉ hiển thị một lần, không lưu lại được",
+            })),
+        )
+            .into_response(),
+        Err(e) if e.to_string().contains("UNIQUE") => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "error": "tên device đã tồn tại" })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+/// GET /api/admin/devices — danh sách + trạng thái online/offline derived.
+async fn admin_list_devices(State(state): State<AppState>) -> Json<serde_json::Value> {
+    match state.db.list_devices(device_offline_secs()) {
+        Ok(devices) => Json(serde_json::json!({
+            "devices": devices.iter().map(device_json).collect::<Vec<_>>(),
+        })),
+        Err(e) => Json(serde_json::json!({ "error": e.to_string() })),
+    }
+}
+
+/// GET /api/admin/devices/{id}/state — device state hiện tại (SPEC §11).
+async fn admin_device_state(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
+    match state.db.device_state(id) {
+        Ok(entries) => Json(serde_json::json!({
+            "device_id": id,
+            "state": entries.iter().map(|(k, v, t)| serde_json::json!({
+                "key": k, "value": v, "updated_at": t,
+            })).collect::<Vec<_>>(),
+        }))
+        .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+/// GET /api/admin/devices/{id} — chi tiết 1 device (SPEC §10).
+async fn admin_get_device(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
+    match state.db.list_devices(device_offline_secs()) {
+        Ok(devices) => match devices.iter().find(|d| d.id == id) {
+            Some(d) => Json(device_json(d)).into_response(),
+            None => (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": format!("không tìm thấy device {id}") })),
+            )
+                .into_response(),
+        },
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+/// POST /api/admin/devices/{id}/rotate-token — token mới 1 lần, token cũ chết ngay (SPEC §10.1).
+async fn admin_rotate_token(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
+    match state.db.rotate_device_token(id) {
+        Ok(Some(token)) => Json(serde_json::json!({
+            "id": id,
+            "token": token,
+            "note": "token chỉ hiển thị một lần; token cũ đã bị thu hồi",
+        }))
+        .into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": format!("không tìm thấy device {id}") })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+/// DELETE /api/admin/devices/{id} — hard cascade (SPEC §10.1).
+async fn admin_delete_device(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
+    match state.db.delete_device(id) {
+        Ok(true) => Json(serde_json::json!({ "status": "deleted", "id": id })).into_response(),
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": format!("không tìm thấy device {id}") })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+/// Body telemetry theo schema chặt (SPEC §11): ts số, values object key→số.
+#[derive(Deserialize)]
+struct TelemetryRequest {
+    ts: i64,
+    values: HashMap<String, f64>,
+}
+
+/// POST /api/device/telemetry — device gửi telemetry bằng X-Device-Token (SPEC §11).
+async fn device_telemetry(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    if body.len() > MAX_TELEMETRY_BODY {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(serde_json::json!({ "error": "body vượt quá 16KB" })),
+        )
+            .into_response();
+    }
+    let token = match headers.get("x-device-token").and_then(|v| v.to_str().ok()) {
+        Some(t) => t.to_string(),
+        None => return unauthorized("thiếu header X-Device-Token").into_response(),
+    };
+    let device = match state.db.device_by_token(&token) {
+        Ok(Some(d)) => d,
+        _ => return unauthorized("device token không hợp lệ").into_response(),
+    };
+    let payload: TelemetryRequest = match serde_json::from_str(&body) {
+        Ok(p) => p,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": format!("body không hợp lệ: {e}") })),
+            )
+                .into_response();
+        }
+    };
+    // Convert f64 values thành Map<String, Value> để tái dùng record_telemetry
+    let mut values = serde_json::Map::new();
+    for (k, v) in &payload.values {
+        values.insert(k.clone(), serde_json::json!(v));
+    }
+    match state.db.record_telemetry(device.id, payload.ts, &values) {
+        Ok(()) => Json(serde_json::json!({ "status": "accepted" })).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
 /// Route /api/* không khớp endpoint nào -> 404 JSON (không rơi về trang HTML).
 /// Lưu ý: uri.path() bên trong nest() đã bị strip prefix "/api", nên tự thêm lại.
 async fn api_not_found(uri: axum::http::Uri) -> impl IntoResponse {
@@ -721,12 +1118,34 @@ fn build_app(state: AppState) -> Router {
             require_auth,
         ));
 
+    // Admin-facing device management — cần JWT user (SPEC §10)
+    let admin_routes = Router::new()
+        .route(
+            "/devices",
+            get(admin_list_devices).post(admin_create_device),
+        )
+        .route("/devices/:id/state", get(admin_device_state))
+        .route("/devices/:id/rotate-token", post(admin_rotate_token))
+        .route(
+            "/devices/:id",
+            get(admin_get_device).delete(admin_delete_device),
+        )
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            require_auth,
+        ));
+
+    // Device-facing — xác thực bằng X-Device-Token riêng, không dùng JWT (SPEC §10)
+    let device_routes = Router::new().route("/telemetry", post(device_telemetry));
+
     Router::new()
         .nest(
             "/api",
             // fallback bên trong nest: /api/* lạ -> 404 JSON
             public_routes
                 .merge(protected_routes)
+                .nest("/admin", admin_routes)
+                .nest("/device", device_routes)
                 .fallback(api_not_found),
         )
         .route("/health", get(health))
@@ -1578,5 +1997,396 @@ mod tests {
             assert_eq!(status, 401);
             assert!(ra.is_none());
         }
+    }
+    // --- IoT Phase 1: device CRUD + token + telemetry + state (SPEC §10–§13) --
+
+    /// Tạo device qua API admin, trả (id, token).
+    async fn create_test_device(app: &Router, token_jwt: &str, name: &str) -> (i64, String) {
+        let (status, body) = call(
+            app.clone(),
+            "POST",
+            "/api/admin/devices",
+            &[
+                ("authorization", &format!("Bearer {token_jwt}")),
+                ("content-type", "application/json"),
+            ],
+            Some(&serde_json::json!({ "name": name }).to_string()),
+        )
+        .await;
+        assert_eq!(status, 201, "tạo device thất bại: {body}");
+        (
+            body["id"].as_i64().unwrap(),
+            body["token"].as_str().unwrap().to_string(),
+        )
+    }
+
+    fn auth_jwt(state: &AppState) -> String {
+        access_token(&state.jwt_secret, 3600)
+    }
+
+    #[tokio::test]
+    async fn admin_create_device_returns_token_once_and_hash_stored() {
+        let state = test_state(3600);
+        let app = build_app(state.clone());
+        let jwt = auth_jwt(&state);
+        let (id, token) = create_test_device(&app, &jwt, "cam-bien-01").await;
+        assert!(token.len() >= 32);
+        // Token plaintext không được lưu trong DB — chỉ hash
+        let hash = hash_device_token(&token);
+        let stored: String = state
+            .db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT token_hash FROM devices WHERE id = ?1",
+                rusqlite::params![id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, hash);
+        assert_ne!(stored, token);
+    }
+
+    #[tokio::test]
+    async fn admin_device_routes_require_jwt() {
+        let state = test_state(3600);
+        let app = build_app(state);
+        let (status, _) = call(app.clone(), "GET", "/api/admin/devices", &[], None).await;
+        assert_eq!(status, 401);
+        let (status, _) = call(
+            app,
+            "POST",
+            "/api/admin/devices",
+            &json_headers(),
+            Some(r#"{"name":"x"}"#),
+        )
+        .await;
+        assert_eq!(status, 401);
+    }
+
+    #[tokio::test]
+    async fn admin_device_duplicate_name_conflict() {
+        let state = test_state(3600);
+        let app = build_app(state.clone());
+        let jwt = auth_jwt(&state);
+        create_test_device(&app, &jwt, "trung").await;
+        let (status, body) = call(
+            app,
+            "POST",
+            "/api/admin/devices",
+            &[
+                ("authorization", &format!("Bearer {jwt}")),
+                ("content-type", "application/json"),
+            ],
+            Some(r#"{"name":"trung"}"#),
+        )
+        .await;
+        assert_eq!(status, 409);
+        assert!(body["error"].is_string());
+    }
+
+    #[tokio::test]
+    async fn device_telemetry_updates_state_and_last_seen() {
+        let state = test_state(3600);
+        let app = build_app(state.clone());
+        let jwt = auth_jwt(&state);
+        let (id, token) = create_test_device(&app, &jwt, "cam-bien-02").await;
+
+        let (status, _) = call(
+            app.clone(),
+            "POST",
+            "/api/device/telemetry",
+            &[
+                ("x-device-token", &token),
+                ("content-type", "application/json"),
+            ],
+            Some(r#"{"ts":1734000000,"values":{"temp":27.5,"hum":80}}"#),
+        )
+        .await;
+        assert_eq!(status, 200);
+
+        // State hiện tại có đủ 2 key
+        let (status, body) = call(
+            app.clone(),
+            "GET",
+            &format!("/api/admin/devices/{id}/state"),
+            &[("authorization", &format!("Bearer {jwt}"))],
+            None,
+        )
+        .await;
+        assert_eq!(status, 200);
+        let keys: Vec<String> = body["state"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["key"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(keys, vec!["hum".to_string(), "temp".to_string()]);
+
+        // last_seen đã cập nhật → device online (SPEC §13)
+        let (_, body) = call(
+            app,
+            "GET",
+            "/api/admin/devices",
+            &[("authorization", &format!("Bearer {jwt}"))],
+            None,
+        )
+        .await;
+        let dev = &body["devices"][0];
+        assert_eq!(dev["online"], true);
+        assert!(dev["last_seen_at"].as_i64().unwrap() > 0);
+    }
+
+    #[tokio::test]
+    async fn device_telemetry_bad_token_or_schema() {
+        let state = test_state(3600);
+        let app = build_app(state.clone());
+        let jwt = auth_jwt(&state);
+        let (_id, token) = create_test_device(&app, &jwt, "cam-bien-03").await;
+
+        // Token sai → 401
+        let (status, body) = call(
+            app.clone(),
+            "POST",
+            "/api/device/telemetry",
+            &[
+                ("x-device-token", "sai-token"),
+                ("content-type", "application/json"),
+            ],
+            Some(r#"{"ts":1,"values":{"a":1}}"#),
+        )
+        .await;
+        assert_eq!(status, 401);
+        assert_eq!(body["error"], "device token không hợp lệ");
+
+        // Thiếu header → 401
+        let (status, _) = call(
+            app.clone(),
+            "POST",
+            "/api/device/telemetry",
+            &json_headers(),
+            Some(r#"{"ts":1,"values":{"a":1}}"#),
+        )
+        .await;
+        assert_eq!(status, 401);
+
+        // Schema lỗi (values không phải object số) → 400
+        let (status, _) = call(
+            app.clone(),
+            "POST",
+            "/api/device/telemetry",
+            &[
+                ("x-device-token", &token),
+                ("content-type", "application/json"),
+            ],
+            Some(r#"{"ts":1,"values":{"a":"khong-phai-so"}}"#),
+        )
+        .await;
+        assert_eq!(status, 400);
+
+        // JSON rách → 400
+        let (status, _) = call(
+            app,
+            "POST",
+            "/api/device/telemetry",
+            &[
+                ("x-device-token", &token),
+                ("content-type", "application/json"),
+            ],
+            Some("{không phải json"),
+        )
+        .await;
+        assert_eq!(status, 400);
+    }
+
+    #[tokio::test]
+    async fn device_telemetry_body_over_16kb_returns_413() {
+        let state = test_state(3600);
+        let app = build_app(state.clone());
+        let jwt = auth_jwt(&state);
+        let (_id, token) = create_test_device(&app, &jwt, "cam-bien-04").await;
+        // Body > 16KB: nhiều key lớn
+        let mut values = serde_json::Map::new();
+        for i in 0..600 {
+            values.insert(
+                format!("key_that_is_quite_long_{i:04}"),
+                serde_json::json!(1.0_f64),
+            );
+        }
+        let body = serde_json::json!({ "ts": 1734000000i64, "values": values }).to_string();
+        assert!(body.len() > MAX_TELEMETRY_BODY);
+        let (status, _) = call(
+            app,
+            "POST",
+            "/api/device/telemetry",
+            &[
+                ("x-device-token", &token),
+                ("content-type", "application/json"),
+            ],
+            Some(&body),
+        )
+        .await;
+        assert_eq!(status, 413);
+    }
+
+    #[tokio::test]
+    async fn rotate_token_invalidates_old_token_immediately() {
+        let state = test_state(3600);
+        let app = build_app(state.clone());
+        let jwt = auth_jwt(&state);
+        let (id, old_token) = create_test_device(&app, &jwt, "cam-bien-05").await;
+
+        // Rotate → token mới
+        let (status, body) = call(
+            app.clone(),
+            "POST",
+            &format!("/api/admin/devices/{id}/rotate-token"),
+            &[("authorization", &format!("Bearer {jwt}"))],
+            None,
+        )
+        .await;
+        assert_eq!(status, 200);
+        let new_token = body["token"].as_str().unwrap().to_string();
+        assert_ne!(new_token, old_token);
+
+        // Token cũ → 401 ngay (SPEC §10.1)
+        let (status, _) = call(
+            app.clone(),
+            "POST",
+            "/api/device/telemetry",
+            &[
+                ("x-device-token", &old_token),
+                ("content-type", "application/json"),
+            ],
+            Some(r#"{"ts":1,"values":{"a":1}}"#),
+        )
+        .await;
+        assert_eq!(status, 401);
+
+        // Token mới → OK
+        let (status, _) = call(
+            app,
+            "POST",
+            "/api/device/telemetry",
+            &[
+                ("x-device-token", &new_token),
+                ("content-type", "application/json"),
+            ],
+            Some(r#"{"ts":1,"values":{"a":1}}"#),
+        )
+        .await;
+        assert_eq!(status, 200);
+    }
+
+    #[tokio::test]
+    async fn delete_device_cascades_state_and_telemetry() {
+        let state = test_state(3600);
+        let app = build_app(state.clone());
+        let jwt = auth_jwt(&state);
+        let (id, token) = create_test_device(&app, &jwt, "cam-bien-06").await;
+        call(
+            app.clone(),
+            "POST",
+            "/api/device/telemetry",
+            &[
+                ("x-device-token", &token),
+                ("content-type", "application/json"),
+            ],
+            Some(r#"{"ts":1,"values":{"a":1.0,"b":2.0}}"#),
+        )
+        .await;
+
+        // Xoá → cascade sạch (SPEC §10.1)
+        let (status, body) = call(
+            app.clone(),
+            "DELETE",
+            &format!("/api/admin/devices/{id}"),
+            &[("authorization", &format!("Bearer {jwt}"))],
+            None,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(body["status"], "deleted");
+        let n_state: i64 = state
+            .db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM device_state WHERE device_id = ?1",
+                rusqlite::params![id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let n_hist: i64 = state
+            .db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM device_telemetry WHERE device_id = ?1",
+                rusqlite::params![id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n_state, 0);
+        assert_eq!(n_hist, 0);
+
+        // Token chết theo device
+        let (status, _) = call(
+            app.clone(),
+            "POST",
+            "/api/device/telemetry",
+            &[
+                ("x-device-token", &token),
+                ("content-type", "application/json"),
+            ],
+            Some(r#"{"ts":1,"values":{"a":1}}"#),
+        )
+        .await;
+        assert_eq!(status, 401);
+
+        // Xoá lần nữa → 404
+        let (status, _) = call(
+            app,
+            "DELETE",
+            &format!("/api/admin/devices/{id}"),
+            &[("authorization", &format!("Bearer {jwt}"))],
+            None,
+        )
+        .await;
+        assert_eq!(status, 404);
+    }
+
+    #[tokio::test]
+    async fn device_routes_not_reachable_via_jwt_and_admin_needs_jwt() {
+        let state = test_state(3600);
+        let app = build_app(state.clone());
+        // JWT user không thay được cho device token
+        let jwt = auth_jwt(&state);
+        let (status, _) = call(
+            app.clone(),
+            "POST",
+            "/api/device/telemetry",
+            &[
+                ("authorization", &format!("Bearer {jwt}")),
+                ("content-type", "application/json"),
+            ],
+            Some(r#"{"ts":1,"values":{"a":1}}"#),
+        )
+        .await;
+        assert_eq!(status, 401);
+        // Unknown device admin route vẫn 404 JSON
+        let (status, body) = call(
+            app,
+            "GET",
+            "/api/admin/unknown",
+            &[("authorization", &format!("Bearer {jwt}"))],
+            None,
+        )
+        .await;
+        assert_eq!(status, 404);
+        assert!(body["error"].is_string());
     }
 }

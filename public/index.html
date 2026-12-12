@@ -159,6 +159,25 @@
     <p class="status" id="session-status" role="status"></p>
   </section>
 
+  <!-- Thiết bị IoT (SPEC §10–§13) -->
+  <section class="card hidden" id="devices-card" aria-labelledby="devices-title">
+    <h2 id="devices-title">Thiết bị IoT</h2>
+    <form id="device-form" novalidate>
+      <div class="field">
+        <label for="device-name">Tên thiết bị mới</label>
+        <input type="text" id="device-name" name="device-name" placeholder="ví dụ: cam-bien-cau-duc" required>
+        <p class="field-error" id="device-error" role="alert"></p>
+      </div>
+      <button type="submit" id="device-btn">Tạo thiết bị</button>
+    </form>
+    <div class="token-box hidden" id="device-token-box" aria-label="Device token (hiển thị 1 lần)"></div>
+    <ul id="device-list" aria-live="polite" style="list-style:none; margin-top:12px;"></ul>
+    <div class="btn-row" style="margin-top:12px;">
+      <button type="button" class="secondary" id="devices-refresh-btn">Làm mới danh sách</button>
+    </div>
+    <p class="status" id="device-status" role="status"></p>
+  </section>
+
   <!-- Log tương tác -->
   <section class="card" aria-labelledby="log-title">
     <h2 id="log-title">Log tương tác</h2>
@@ -212,6 +231,8 @@
     const claims = decodeJwt(accessToken) || {};
     $("login-card").classList.add("hidden");
     $("session-card").classList.remove("hidden");
+    $("devices-card").classList.remove("hidden");
+    loadDevices();
     $("session-info").textContent = "Đăng nhập: " + (claims.sub || "?") + " · access token hết hạn sau " + pair.access_expires_in + "s";
     $("token-preview").textContent = accessToken;
     $("session-status").textContent = "";
@@ -222,6 +243,9 @@
     refreshToken = null;
     $("session-card").classList.add("hidden");
     $("login-card").classList.remove("hidden");
+    $("devices-card").classList.add("hidden");
+    $("device-list").innerHTML = "";
+    $("device-token-box").classList.add("hidden");
     $("token-preview").textContent = "";
     if (msg) log(msg, false);
   }
@@ -298,6 +322,97 @@
     if (ok) { clearSession(); log("Đăng xuất: token đã thu hồi (" + (body.status || "ok") + ")", true); }
     else { log("Logout lỗi: " + (body.error || "?"), false); }
   });
+
+  // ---- Thiết bị IoT ----
+  async function loadDevices() {
+    const { ok, body } = await api("/api/admin/devices");
+    const list = $("device-list");
+    if (!ok) {
+      $("device-status").textContent = (body && body.error) || "Không tải được danh sách.";
+      return;
+    }
+    const devices = body.devices || [];
+    if (devices.length === 0) {
+      list.innerHTML = '<li style="padding:8px 0; color:var(--text-dim);">Chưa có thiết bị nào.</li>';
+      $("device-status").textContent = "";
+      return;
+    }
+    list.innerHTML = "";
+    for (const d of devices) {
+      const li = document.createElement("li");
+      li.style.cssText = "padding:10px 0; border-bottom:1px solid var(--border); display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;";
+      const dot = d.online ? "🟢" : "⚪";
+      const seen = d.last_seen_at ? new Date(d.last_seen_at * 1000).toLocaleTimeString() : "chưa có";
+      li.innerHTML =
+        '<span>' + dot + " <strong>" + escapeHtml(d.name) + "</strong> · " +
+        (d.online ? "online" : "offline") + " · cuối: " + seen + "</span>";
+      const btns = document.createElement("span");
+      const stateBtn = document.createElement("button");
+      stateBtn.type = "button"; stateBtn.className = "secondary"; stateBtn.textContent = "State";
+      stateBtn.addEventListener("click", () => showDeviceState(d.id));
+      const rotBtn = document.createElement("button");
+      rotBtn.type = "button"; rotBtn.className = "secondary"; rotBtn.textContent = "Rotate token";
+      rotBtn.addEventListener("click", async () => {
+        if (!confirm("Rotate token cho \"" + d.name + "\"? Token cũ sẽ chết ngay.")) return;
+        const { ok: r2, body: b2 } = await api("/api/admin/devices/" + d.id + "/rotate-token", { method: "POST" });
+        if (r2) {
+          showDeviceToken("Token mới (chỉ hiển thị 1 lần):", b2.token);
+          loadDevices();
+        } else { $("device-status").textContent = b2.error || "Rotate lỗi."; }
+      });
+      const delBtn = document.createElement("button");
+      delBtn.type = "button"; delBtn.textContent = "Xoá";
+      delBtn.addEventListener("click", async () => {
+        if (!confirm("Xoá \"" + d.name + "\"? Toàn bộ state + telemetry sẽ mất.")) return;
+        const { ok: r3, body: b3 } = await api("/api/admin/devices/" + d.id, { method: "DELETE" });
+        if (r3) { loadDevices(); } else { $("device-status").textContent = b3.error || "Xoá lỗi."; }
+      });
+      btns.appendChild(stateBtn); btns.appendChild(rotBtn); btns.appendChild(delBtn);
+      li.appendChild(btns);
+      list.appendChild(li);
+    }
+    $("device-status").textContent = "";
+  }
+
+  function escapeHtml(s) {
+    return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  }
+
+  function showDeviceToken(label, token) {
+    const box = $("device-token-box");
+    box.classList.remove("hidden");
+    box.textContent = label + " " + token;
+  }
+
+  async function showDeviceState(id) {
+    const { ok, body } = await api("/api/admin/devices/" + id + "/state");
+    if (!ok) { $("device-status").textContent = body.error || "Không xem được state."; return; }
+    const entries = body.state || [];
+    const text = entries.length === 0 ? "(chưa có dữ liệu)"
+      : entries.map((e) => e.key + " = " + e.value + " (" + new Date(e.updated_at * 1000).toLocaleTimeString() + ")").join(", ");
+    $("device-status").textContent = "State #" + id + ": " + text;
+  }
+
+  $("device-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const err = $("device-error");
+    err.textContent = "";
+    const name = $("device-name").value.trim();
+    if (!name) { err.textContent = "Nhập tên thiết bị."; $("device-name").focus(); return; }
+    const { ok, status, body } = await api("/api/admin/devices", {
+      method: "POST",
+      body: JSON.stringify({ name }),
+    }, $("device-btn"));
+    if (ok) {
+      showDeviceToken("Token của \"" + name + "\" (chỉ hiển thị 1 lần, hãy lưu lại):", body.token);
+      $("device-name").value = "";
+      loadDevices();
+    } else {
+      err.textContent = (body && body.error) || "Tạo thất bại (HTTP " + status + ").";
+    }
+  });
+
+  $("devices-refresh-btn").addEventListener("click", loadDevices);
 
   // ---- Health ----
   (async () => {

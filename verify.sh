@@ -16,6 +16,7 @@ export PORT
 export JWT_SECRET="${JWT_SECRET:-smoke-test-secret-0123456789}"
 export ADMIN_USER=admin ADMIN_PASS="ChaoRust2024!"
 export DATABASE_URL="$PWD/data/verify-app.db"
+export LOGIN_WINDOW_SECS=3                  # rút ngắn cửa sổ rate-limit để verify không phải sleep 60s
 rm -f "$DATABASE_URL"
 
 PASS=0; FAIL=0
@@ -173,6 +174,55 @@ RA=$(echo "$hdr" | grep -i '^retry-after:' | tr -d '\r' | awk '{print $2}')
 # Login đúng khi đang bị chặn vẫn 429 (không verify credential — SPEC §5.1)
 code=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$BASE/api/login" -H "Content-Type: application/json" -d '{"username":"admin","password":"ChaoRust2024!"}')
 [ "$code" = "429" ]; check "login ĐÚNG khi đang bị chặn -> vẫn 429" $?
+
+# 16c. IoT Phase 1 (SPEC §10–§13): device CRUD + token + telemetry + state.
+#      Lưu ý: case 16b vừa chặn login từ 127.0.0.1 -> chờ hết cửa sổ
+#      (LOGIN_WINDOW_SECS=3 từ đầu script) rồi login lại lấy token tươi.
+sleep 4
+PAIR2=$(curl -s -X POST "$BASE/api/login" -H "Content-Type: application/json" -d '{"username":"admin","password":"ChaoRust2024!"}')
+TOKEN=$(echo "$PAIR2" | python3 -c 'import sys,json; print(json.load(sys.stdin)["access_token"])')
+[ -n "$TOKEN" ]; check "login lại sau rate-limit -> access token cho case IoT" $?
+DEV=$(curl -s -X POST "$BASE/api/admin/devices" -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" -d '{"name":"cam-bien-verify"}')
+DEV_ID=$(echo "$DEV" | python3 -c 'import sys,json; print(json.load(sys.stdin)["id"])')
+DEV_TOKEN=$(echo "$DEV" | python3 -c 'import sys,json; print(json.load(sys.stdin)["token"])')
+[ -n "$DEV_ID" ] && [ -n "$DEV_TOKEN" ]; check "POST /api/admin/devices -> id + token 1 lần" $?
+
+code=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$BASE/api/device/telemetry" \
+  -H "X-Device-Token: $DEV_TOKEN" -H "Content-Type: application/json" \
+  -d '{"ts":'"$(date +%s)"',"values":{"temp":27.5,"hum":80}}')
+[ "$code" = "200" ]; check "POST /api/device/telemetry token đúng -> 200" $?
+
+code=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$BASE/api/device/telemetry" \
+  -H "X-Device-Token: sai-token" -H "Content-Type: application/json" \
+  -d '{"ts":1,"values":{"a":1}}')
+[ "$code" = "401" ]; check "telemetry token sai -> 401" $?
+
+body=$(curl -s "$BASE/api/admin/devices/$DEV_ID/state" -H "Authorization: Bearer $TOKEN")
+echo "$body" | grep -q '"key":"temp"' && echo "$body" | grep -q '"key":"hum"'; check "GET /api/admin/devices/{id}/state -> temp+hum" $?
+
+body=$(curl -s "$BASE/api/admin/devices" -H "Authorization: Bearer $TOKEN")
+echo "$body" | grep -q '"online":true'; check "device có telemetry -> online=true (last_seen)" $?
+
+ROT=$(curl -s -X POST "$BASE/api/admin/devices/$DEV_ID/rotate-token" -H "Authorization: Bearer $TOKEN")
+ROT_TOKEN=$(echo "$ROT" | python3 -c 'import sys,json; print(json.load(sys.stdin)["token"])')
+code=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$BASE/api/device/telemetry" \
+  -H "X-Device-Token: $DEV_TOKEN" -H "Content-Type: application/json" -d '{"ts":1,"values":{"a":1}}')
+[ "$code" = "401" ]; check "rotate-token -> token cũ bị thu hồi ngay (401)" $?
+code=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$BASE/api/device/telemetry" \
+  -H "X-Device-Token: $ROT_TOKEN" -H "Content-Type: application/json" -d '{"ts":1,"values":{"a":1}}')
+[ "$code" = "200" ]; check "rotate-token -> token mới dùng được (200)" $?
+
+code=$(curl -s -o /dev/null -w "%{http_code}" -X DELETE "$BASE/api/admin/devices/$DEV_ID" -H "Authorization: Bearer $TOKEN")
+[ "$code" = "200" ]; check "DELETE /api/admin/devices/{id} -> deleted" $?
+code=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$BASE/api/device/telemetry" \
+  -H "X-Device-Token: $ROT_TOKEN" -H "Content-Type: application/json" -d '{"ts":1,"values":{"a":1}}')
+[ "$code" = "401" ]; check "device bị xoá -> token chết theo (401)" $?
+
+code=$(curl -s -o /dev/null -w "%{http_code}" "$BASE/api/admin/devices" -H "Authorization: Bearer $TOKEN")
+[ "$code" = "200" ]; check "GET /api/admin/devices có JWT -> 200" $?
+code=$(curl -s -o /dev/null -w "%{http_code}" "$BASE/api/admin/devices")
+[ "$code" = "401" ]; check "GET /api/admin/devices không JWT -> 401" $?
 
 # 17. Concurrency (SPEC §2.7): 8 request refresh song song cùng 1 token.
 #     Lưu ý: case 16b vừa làm 127.0.0.1 bị chặn login — chờ hết Retry-After

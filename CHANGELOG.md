@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- IoT Phase 1 — quản lý thiết bị: admin tạo/liệt kê/xem/xoá device qua `/api/admin/devices/*` (JWT), token device SHA-256 hash hiển thị 1 lần, rotate token thu hồi ngay (SPEC §10–§13).
+- Thu nhận telemetry: `POST /api/device/telemetry` (header `X-Device-Token`), body giới hạn 16KB; upsert `device_state` + ghi `device_telemetry` + cập nhật `last_seen` (ADR 0003).
+- Online/offline suy ra từ `last_seen` qua `DEVICE_OFFLINE_SECS` (mặc định 60s).
+- UI console: card "Thiết bị IoT" — tạo device (token 1 lần), danh sách online/offline, xem state, rotate/xoá token.
+- Docs: GLOSSARY nhóm IoT, SPEC Phần II §10–§18, ADR 0001–0003, `docs/iot-draft-spec.md`.
+- verify.sh: 11 case smoke IoT Phase 1 (tổng 37 case); `LOGIN_WINDOW_SECS=3` khi verify.
+
 ## [0.1.0] - 2026-12-12
 
 ### Added
