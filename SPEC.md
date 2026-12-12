@@ -204,7 +204,7 @@ Lớp IoT bổ sung trên nền §1–§9. Thuật ngữ theo `GLOSSARY.md` (nh�
 
 - Device coi là **online** nếu `last_seen` trong `DEVICE_OFFLINE_SECS` (mặc định 60s); ngược lại offline.
 - Trạng thái là derived (tính lúc query) — không có cron, không có sự kiện nền.
-- Phase này chỉ hiển thị trên UI; chưa có alerting (email/Telegram) — để phase sau.
+- Trạng thái derived là nguồn cho UI; riêng alerting offline/online dùng task nền mô tả ở §19 (Phase 4).
 
 ## 14. Lưu trữ & purge
 
@@ -222,12 +222,14 @@ Lớp IoT bổ sung trên nền §1–§9. Thuật ngữ theo `GLOSSARY.md` (nh�
 
 - Integration test: CRUD device; telemetry hợp lệ/lỗi schema/body >16KB; token sai → 401; token device cũ sau rotate → 401; xoá device cascade sạch bảng liên quan; command polling + ack + expired (Phase 2).
 - verify.sh: thêm case device gửi telemetry + admin xem state (Phase 1), gửi command + device poll/ack (Phase 2).
+- verify.sh: thêm case offline detection → alert record xuất hiện + Telegram gửi best-effort (Phase 4).
 
 ## 17. Thứ tự triển khai (tracer-bullet)
 
 1. **Phase 1**: device CRUD + token (hiển thị 1 lần, rotate) + telemetry in + device state + UI tối thiểu (`/devices` xem state). Mỗi bước end-to-end verify được qua verify.sh.
 2. **Phase 2**: command polling + ack (vòng đời pending→delivered→acked/expired).
 3. **Phase 3**: đồ thị telemetry history + purge retention task.
+4. **Phase 4**: alerting offline/online (task nền + Telegram webhook + badge UI).
 
 ## 18. Cấu hình môi trường (bổ sung)
 
@@ -236,3 +238,25 @@ Lớp IoT bổ sung trên nền §1–§9. Thuật ngữ theo `GLOSSARY.md` (nh�
 | `DEVICE_OFFLINE_SECS` | `60` | Ngưỡng coi device offline (không có last_seen trong khoảng này) |
 | `COMMAND_TTL_SECS` | `300` | Hạn command chờ device nhận/ack, quá hạn → expired (Phase 2) |
 | `TELEMETRY_RETENTION_SECS` | `2592000` | Telemetry history giữ 30 ngày rồi purge (Phase 3) |
+| `ALERT_CHECK_SECS` | `30` | Chu kỳ task nền quét thay đổi online↔offline (Phase 4) |
+| `TELEGRAM_BOT_TOKEN` | _rỗng_ | Token bot Telegram để gửi cảnh báo; rỗng = tắt gửi Telegram |
+| `TELEGRAM_CHAT_ID` | _rỗng_ | Chat id nhận cảnh báo; rỗng = tắt gửi Telegram |
+
+## 19. Alerting offline/online (Phase 4)
+
+- Task nền (tokio, chu kỳ `ALERT_CHECK_SECS`, mặc định 30s) so sánh trạng thái derived (§13) với
+  trạng thái đã ghi nhận lần cuối của từng device.
+- Chỉ cảnh báo khi **chuyển trạng thái** (online→offline hoặc offline→online), không spam
+  lặp lại mỗi chu kỳ khi trạng thái giữ nguyên.
+- Device chưa từng gửi telemetry (chưa có last_seen) coi là offline nhưng **không** alert
+  lần đầu — chỉ alert sau khi đã online ít nhất một lần (tránh flood lúc server mới start).
+- Mỗi lần chuyển trạng thái ghi một hàng `device_alerts` (device_id, kind offline|online,
+  ts) và log ra stdout.
+- Nếu cấu hình đủ `TELEGRAM_BOT_TOKEN` + `TELEGRAM_CHAT_ID`: gửi message qua Telegram Bot API
+  (`sendMessage`, HTTPS) **best-effort** — lỗi mạng/Telegram chỉ log, không retry, không
+  chặn pipeline. Thiếu một trong hai env ⇒ chế độ offline-only (chỉ ghi DB + log).
+- Trạng thái "lần cuối" lưu in-memory; khởi động lại server coi như tất cả device chưa
+  alert — chu kỳ đầu sau restart chỉ thiết lập baseline (không alert), nhất quán với quy tắc
+  ở trên.
+- UI: device offline có badge `OFFLINE`, vừa chuyển offline/online trong phiên hiện tại có
+  thể đánh dấu thêm (client-side).
