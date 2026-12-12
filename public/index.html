@@ -172,6 +172,20 @@
     </form>
     <div class="token-box hidden" id="device-token-box" aria-label="Device token (hiển thị 1 lần)"></div>
     <ul id="device-list" aria-live="polite" style="list-style:none; margin-top:12px;"></ul>
+    <form id="command-form" novalidate style="margin-top:12px; display:flex; gap:8px; flex-wrap:wrap; align-items:end;">
+      <div class="field" style="min-width:120px;">
+        <label for="cmd-device">Thiết bị</label>
+        <select id="cmd-device"></select>
+      </div>
+      <div class="field" style="min-width:140px;">
+        <label for="cmd-action">Action</label>
+        <input type="text" id="cmd-action" placeholder="ví dụ: reboot" required>
+      </div>
+      <button type="submit" id="cmd-btn" class="secondary">Gửi lệnh</button>
+      <button type="button" id="cmd-refresh-btn" class="secondary">Xem lệnh</button>
+    </form>
+    <p class="field-error" id="cmd-error" role="alert"></p>
+    <ul id="cmd-list" aria-live="polite" style="list-style:none;"></ul>
     <div class="btn-row" style="margin-top:12px;">
       <button type="button" class="secondary" id="devices-refresh-btn">Làm mới danh sách</button>
     </div>
@@ -245,6 +259,8 @@
     $("login-card").classList.remove("hidden");
     $("devices-card").classList.add("hidden");
     $("device-list").innerHTML = "";
+    $("cmd-list").innerHTML = "";
+    $("cmd-error").textContent = "";
     $("device-token-box").classList.add("hidden");
     $("token-preview").textContent = "";
     if (msg) log(msg, false);
@@ -332,6 +348,7 @@
       return;
     }
     const devices = body.devices || [];
+    updateCommandFormDevices(devices);
     if (devices.length === 0) {
       list.innerHTML = '<li style="padding:8px 0; color:var(--text-dim);">Chưa có thiết bị nào.</li>';
       $("device-status").textContent = "";
@@ -411,6 +428,69 @@
       err.textContent = (body && body.error) || "Tạo thất bại (HTTP " + status + ").";
     }
   });
+
+  function updateCommandFormDevices(devices) {
+    const sel = $("cmd-device");
+    const prev = sel.value;
+    sel.innerHTML = "";
+    for (const d of devices) {
+      const opt = document.createElement("option");
+      opt.value = String(d.id);
+      opt.textContent = d.name;
+      sel.appendChild(opt);
+    }
+    if (prev && devices.some((d) => String(d.id) === prev)) sel.value = prev;
+  }
+
+  async function showDeviceCommands() {
+    const id = $("cmd-device").value;
+    const err = $("cmd-error");
+    err.textContent = "";
+    const list = $("cmd-list");
+    if (!id) { err.textContent = "Chưa có thiết bị nào để gửi lệnh."; return; }
+    const { ok, body } = await api("/api/admin/devices/" + id + "/commands");
+    if (!ok) { err.textContent = body.error || "Không xem được lệnh."; return; }
+    const cmds = body.commands || [];
+    if (cmds.length === 0) {
+      list.innerHTML = '<li style="padding:6px 0; color:var(--text-dim);">Chưa có lệnh nào.</li>';
+      return;
+    }
+    list.innerHTML = "";
+    for (const c of cmds) {
+      const li = document.createElement("li");
+      li.style.cssText = "padding:6px 0; border-bottom:1px solid var(--border); font-size:0.95em;";
+      const when = new Date(c.created_at * 1000).toLocaleTimeString();
+      let extra = "";
+      if (c.status === "acked") extra = c.ok ? " · " + (c.result || "ok") : " · THẤT BẠI: " + (c.result || "?");
+      li.innerHTML =
+        "#" + c.id + " · <strong>" + escapeHtml(c.action) + "</strong> · " +
+        escapeHtml(c.status) + " · " + when + extra;
+      list.appendChild(li);
+    }
+  }
+
+  $("command-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const err = $("cmd-error");
+    err.textContent = "";
+    const id = $("cmd-device").value;
+    const action = $("cmd-action").value.trim();
+    if (!id) { err.textContent = "Chưa có thiết bị nào."; return; }
+    if (!action) { err.textContent = "Nhập action."; $("cmd-action").focus(); return; }
+    const { ok, status, body } = await api("/api/admin/devices/" + id + "/commands", {
+      method: "POST",
+      body: JSON.stringify({ action }),
+    }, $("cmd-btn"));
+    if (ok) {
+      $("cmd-action").value = "";
+      showDeviceCommands();
+    } else {
+      err.textContent = (body && body.error) || "Gửi lệnh thất bại (HTTP " + status + ").";
+    }
+  });
+
+  $("cmd-refresh-btn").addEventListener("click", showDeviceCommands);
+  $("cmd-device").addEventListener("change", showDeviceCommands);
 
   $("devices-refresh-btn").addEventListener("click", loadDevices);
 

@@ -86,7 +86,21 @@ impl Db {
                 value REAL NOT NULL,
                 updated_at INTEGER NOT NULL,
                 PRIMARY KEY (device_id, key)
-            );",
+            );
+            CREATE TABLE IF NOT EXISTS device_commands (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                device_id INTEGER NOT NULL,
+                action TEXT NOT NULL,
+                params TEXT NOT NULL,
+                status TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                delivered_at INTEGER,
+                acked_at INTEGER,
+                ok INTEGER,
+                result TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_commands_device_status
+                ON device_commands(device_id, status);",
         )
         .expect("tạo schema SQLite thất bại");
 
@@ -107,11 +121,14 @@ impl Db {
         let token = generate_device_token();
         let hash = hash_device_token(&token);
         let conn = self.conn.lock().unwrap();
-        let id = conn.execute(
+        conn.execute(
             "INSERT INTO devices (name, token_hash) VALUES (?1, ?2)",
             rusqlite::params![name, hash],
         )?;
-        Ok((id as i64, token))
+        // Lưu ý: `execute` trả về số dòng thay đổi, KHÔNG phải rowid. Dùng
+        // `last_insert_rowid` để lấy id thật (tránh bug id luôn = 1).
+        let id = conn.last_insert_rowid();
+        Ok((id, token))
     }
 
     /// Danh sách device kèm trạng thái derived online/offline (SPEC §13).
@@ -169,7 +186,138 @@ impl Db {
             "DELETE FROM device_telemetry WHERE device_id = ?1",
             rusqlite::params![id],
         )?;
+        conn.execute(
+            "DELETE FROM device_commands WHERE device_id = ?1",
+            rusqlite::params![id],
+        )?;
         Ok(true)
+    }
+
+    // -----------------------------------------------------------------------
+    // Command (SPEC §12, ADR 0002): vòng đời pending → delivered → acked|failed|expired
+    // -----------------------------------------------------------------------
+
+    /// Expire các command quá TTL (SPEC §12): pending/delivered đã quá hạn
+    /// `ttl_secs` kể từ created_at → expired. Called lazily trước mỗi thao tác
+    /// liên quan command — không cần cron (SPEC §13 tinh thần derived).
+    fn expire_commands(&self, ttl_secs: u64) -> rusqlite::Result<usize> {
+        let cutoff = now_unix() as i64 - ttl_secs as i64;
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute(
+            "UPDATE device_commands SET status = 'expired'
+             WHERE status IN ('pending', 'delivered') AND created_at < ?1",
+            rusqlite::params![cutoff],
+        )?;
+        Ok(n)
+    }
+
+    /// Admin gửi lệnh mới — trạng thái pending (SPEC §12). Device không tồn tại → None.
+    fn create_command(
+        &self,
+        device_id: i64,
+        action: &str,
+        params: &serde_json::Value,
+    ) -> rusqlite::Result<Option<i64>> {
+        {
+            let conn = self.conn.lock().unwrap();
+            let exists: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM devices WHERE id = ?1",
+                rusqlite::params![device_id],
+                |r| r.get(0),
+            )?;
+            if exists == 0 {
+                return Ok(None);
+            }
+        }
+        let conn = self.conn.lock().unwrap();
+        let id = conn.execute(
+            "INSERT INTO device_commands (device_id, action, params, status, created_at)
+             VALUES (?1, ?2, ?3, 'pending', ?4)",
+            rusqlite::params![device_id, action, params.to_string(), now_unix() as i64],
+        )?;
+        Ok(Some(id as i64))
+    }
+
+    /// Device poll (SPEC §12): trả command pending của device và đánh dấu delivered.
+    fn poll_commands(&self, device_id: i64, ttl_secs: u64) -> rusqlite::Result<Vec<CommandRow>> {
+        self.expire_commands(ttl_secs)?;
+        let now = now_unix() as i64;
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, action, params FROM device_commands
+             WHERE device_id = ?1 AND status = 'pending' ORDER BY id",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![device_id], |r| {
+            Ok(CommandRow {
+                id: r.get(0)?,
+                action: r.get(1)?,
+                params: r.get(2)?,
+                status: "pending".to_string(),
+                created_at: 0,
+                delivered_at: None,
+                acked_at: None,
+                ok: None,
+                result: None,
+            })
+        })?;
+        let out: Vec<CommandRow> = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        for c in &out {
+            conn.execute(
+                "UPDATE device_commands SET status = 'delivered', delivered_at = ?1 WHERE id = ?2",
+                rusqlite::params![now, c.id],
+            )?;
+        }
+        Ok(out)
+    }
+
+    /// Device ack (SPEC §12): chỉ nhận ack command `delivered` thuộc về device.
+    /// Trả true nếu đã ghi nhận; false nếu không tồn tại/không đúng trạng thái.
+    fn ack_command(
+        &self,
+        device_id: i64,
+        cmd_id: i64,
+        ok: bool,
+        result: Option<&str>,
+    ) -> rusqlite::Result<bool> {
+        let now = now_unix() as i64;
+        let n = self.conn.lock().unwrap().execute(
+            "UPDATE device_commands
+             SET status = ?1, acked_at = ?2, ok = ?3, result = ?4
+             WHERE id = ?5 AND device_id = ?6 AND status = 'delivered'",
+            rusqlite::params![
+                if ok { "acked" } else { "failed" },
+                now,
+                if ok { 1 } else { 0 },
+                result,
+                cmd_id,
+                device_id
+            ],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Danh sách command của device (admin xem) — mới nhất trước.
+    fn list_commands(&self, device_id: i64, ttl_secs: u64) -> rusqlite::Result<Vec<CommandRow>> {
+        self.expire_commands(ttl_secs)?;
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, action, params, status, created_at, delivered_at, acked_at, ok, result
+             FROM device_commands WHERE device_id = ?1 ORDER BY id DESC",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![device_id], |r| {
+            Ok(CommandRow {
+                id: r.get(0)?,
+                action: r.get(1)?,
+                params: r.get(2)?,
+                status: r.get(3)?,
+                created_at: r.get(4)?,
+                delivered_at: r.get(5)?,
+                acked_at: r.get(6)?,
+                ok: r.get(7)?,
+                result: r.get(8)?,
+            })
+        })?;
+        rows.collect()
     }
 
     /// Tìm device theo token (hash SHA-256). Token sai/đã xoá → None (SPEC §10).
@@ -745,6 +893,20 @@ struct DeviceRow {
     online: bool,
 }
 
+/// Một command trong vòng đời pending → delivered → acked|failed|expired (SPEC §12).
+#[derive(Debug, Clone)]
+struct CommandRow {
+    id: i64,
+    action: String,
+    params: String,
+    status: String,
+    created_at: i64,
+    delivered_at: Option<i64>,
+    acked_at: Option<i64>,
+    ok: Option<i64>,
+    result: Option<String>,
+}
+
 /// Sinh device token random 32 byte, mã hex (SPEC §10).
 fn generate_device_token() -> String {
     use rand::RngCore;
@@ -1073,6 +1235,167 @@ async fn device_telemetry(
     }
 }
 
+/// Hạn command chờ device nhận/ack giây, từ env COMMAND_TTL_SECS (SPEC §12).
+fn command_ttl_secs() -> u64 {
+    std::env::var("COMMAND_TTL_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(300)
+}
+
+/// Serialize CommandRow thành JSON (params parse lại từ TEXT).
+fn command_json(c: &CommandRow) -> serde_json::Value {
+    serde_json::json!({
+        "id": c.id,
+        "action": c.action,
+        "params": serde_json::from_str::<serde_json::Value>(&c.params).unwrap_or(serde_json::json!(null)),
+        "status": c.status,
+        "created_at": c.created_at,
+        "delivered_at": c.delivered_at,
+        "acked_at": c.acked_at,
+        "ok": c.ok.map(|v| v == 1),
+        "result": c.result,
+    })
+}
+
+#[derive(Deserialize)]
+struct CreateCommandRequest {
+    action: String,
+    #[serde(default)]
+    params: serde_json::Value,
+}
+
+/// POST /api/admin/devices/{id}/commands — admin gửi lệnh, status pending (SPEC §12).
+async fn admin_create_command(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(payload): Json<CreateCommandRequest>,
+) -> Response {
+    let action = payload.action.trim();
+    if action.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "action không được rỗng" })),
+        )
+            .into_response();
+    }
+    let params = if payload.params.is_null() {
+        serde_json::json!({})
+    } else {
+        payload.params
+    };
+    match state.db.create_command(id, action, &params) {
+        Ok(Some(cmd_id)) => (
+            StatusCode::CREATED,
+            Json(serde_json::json!({
+                "id": cmd_id,
+                "device_id": id,
+                "action": action,
+                "params": params,
+                "status": "pending",
+            })),
+        )
+            .into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": format!("không tìm thấy device {id}") })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+/// GET /api/admin/devices/{id}/commands — lịch sử lệnh của device (SPEC §12).
+async fn admin_list_commands(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Json<serde_json::Value> {
+    match state.db.list_commands(id, command_ttl_secs()) {
+        Ok(commands) => Json(serde_json::json!({
+            "device_id": id,
+            "commands": commands.iter().map(command_json).collect::<Vec<_>>(),
+        })),
+        Err(e) => Json(serde_json::json!({ "error": e.to_string() })),
+    }
+}
+
+/// GET /api/device/commands — device poll lấy lệnh pending, đánh dấu delivered (SPEC §12).
+async fn device_poll_commands(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let token = match headers.get("x-device-token").and_then(|v| v.to_str().ok()) {
+        Some(t) => t.to_string(),
+        None => return unauthorized("thiếu header X-Device-Token").into_response(),
+    };
+    let device = match state.db.device_by_token(&token) {
+        Ok(Some(d)) => d,
+        _ => return unauthorized("device token không hợp lệ").into_response(),
+    };
+    match state.db.poll_commands(device.id, command_ttl_secs()) {
+        Ok(commands) => Json(serde_json::json!({
+            "commands": commands.iter().map(command_json).collect::<Vec<_>>(),
+        }))
+        .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+/// Body ack theo schema chặt (SPEC §12): ok bool, result string tùy chọn.
+#[derive(Deserialize)]
+struct AckCommandRequest {
+    ok: bool,
+    #[serde(default)]
+    result: Option<String>,
+}
+
+/// POST /api/device/commands/{cmd_id}/ack — device ack kết quả (SPEC §12).
+async fn device_ack_command(
+    State(state): State<AppState>,
+    Path(cmd_id): Path<i64>,
+    headers: HeaderMap,
+    payload: Result<Json<AckCommandRequest>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let token = match headers.get("x-device-token").and_then(|v| v.to_str().ok()) {
+        Some(t) => t.to_string(),
+        None => return unauthorized("thiếu header X-Device-Token").into_response(),
+    };
+    let device = match state.db.device_by_token(&token) {
+        Ok(Some(d)) => d,
+        _ => return unauthorized("device token không hợp lệ").into_response(),
+    };
+    let Json(body) = match payload {
+        Ok(j) => j,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": format!("body không hợp lệ: {e}") })),
+            )
+                .into_response();
+        }
+    };
+    match state.db.ack_command(device.id, cmd_id, body.ok, body.result.as_deref()) {
+        Ok(true) => Json(serde_json::json!({ "status": if body.ok { "acked" } else { "failed" }, "id": cmd_id })).into_response(),
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({
+                "error": format!("không tìm thấy command {cmd_id} ở trạng thái delivered cho device này")
+            })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
 /// Route /api/* không khớp endpoint nào -> 404 JSON (không rơi về trang HTML).
 /// Lưu ý: uri.path() bên trong nest() đã bị strip prefix "/api", nên tự thêm lại.
 async fn api_not_found(uri: axum::http::Uri) -> impl IntoResponse {
@@ -1125,6 +1448,10 @@ fn build_app(state: AppState) -> Router {
             get(admin_list_devices).post(admin_create_device),
         )
         .route("/devices/:id/state", get(admin_device_state))
+        .route(
+            "/devices/:id/commands",
+            get(admin_list_commands).post(admin_create_command),
+        )
         .route("/devices/:id/rotate-token", post(admin_rotate_token))
         .route(
             "/devices/:id",
@@ -1136,7 +1463,10 @@ fn build_app(state: AppState) -> Router {
         ));
 
     // Device-facing — xác thực bằng X-Device-Token riêng, không dùng JWT (SPEC §10)
-    let device_routes = Router::new().route("/telemetry", post(device_telemetry));
+    let device_routes = Router::new()
+        .route("/telemetry", post(device_telemetry))
+        .route("/commands", get(device_poll_commands))
+        .route("/commands/:cmd_id/ack", post(device_ack_command));
 
     Router::new()
         .nest(
@@ -2357,6 +2687,316 @@ mod tests {
         )
         .await;
         assert_eq!(status, 404);
+    }
+
+    // --- IoT Phase 2: command polling + ack (SPEC §12, ADR 0002) --------------
+
+    /// Gửi command qua API admin, trả cmd id.
+    async fn create_test_command(
+        app: &Router,
+        jwt: &str,
+        device_id: i64,
+        body: serde_json::Value,
+    ) -> (u16, serde_json::Value) {
+        call(
+            app.clone(),
+            "POST",
+            &format!("/api/admin/devices/{device_id}/commands"),
+            &[
+                ("authorization", &format!("Bearer {jwt}")),
+                ("content-type", "application/json"),
+            ],
+            Some(&body.to_string()),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn command_lifecycle_pending_delivered_acked() {
+        let state = test_state(3600);
+        let app = build_app(state.clone());
+        let jwt = auth_jwt(&state);
+        let (id, token) = create_test_device(&app, &jwt, "cmd-01").await;
+
+        // Admin gửi lệnh → 201 pending
+        let (status, body) = create_test_command(
+            &app,
+            &jwt,
+            id,
+            serde_json::json!({ "action": "reboot", "params": { "delay": 5 } }),
+        )
+        .await;
+        assert_eq!(status, 201);
+        let cmd_id = body["id"].as_i64().unwrap();
+        assert_eq!(body["status"], "pending");
+
+        // Device poll → nhận lệnh, server mark delivered
+        let (status, body) = call(
+            app.clone(),
+            "GET",
+            "/api/device/commands",
+            &[("x-device-token", &token)],
+            None,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(body["commands"].as_array().unwrap().len(), 1);
+        assert_eq!(body["commands"][0]["action"], "reboot");
+        assert_eq!(body["commands"][0]["params"]["delay"], 5);
+
+        // Poll lần nữa → hết pending
+        let (_, body) = call(
+            app.clone(),
+            "GET",
+            "/api/device/commands",
+            &[("x-device-token", &token)],
+            None,
+        )
+        .await;
+        assert_eq!(body["commands"].as_array().unwrap().len(), 0);
+
+        // Ack ok → acked
+        let (status, body) = call(
+            app.clone(),
+            "POST",
+            &format!("/api/device/commands/{cmd_id}/ack"),
+            &[
+                ("x-device-token", &token),
+                ("content-type", "application/json"),
+            ],
+            Some(r#"{"ok":true,"result":"done"}"#),
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(body["status"], "acked");
+
+        // Ack lần nữa → 404 (không còn delivered)
+        let (status, _) = call(
+            app.clone(),
+            "POST",
+            &format!("/api/device/commands/{cmd_id}/ack"),
+            &[
+                ("x-device-token", &token),
+                ("content-type", "application/json"),
+            ],
+            Some(r#"{"ok":true}"#),
+        )
+        .await;
+        assert_eq!(status, 404);
+
+        // Admin xem lịch sử → acked kèm result
+        let (status, body) = call(
+            app,
+            "GET",
+            &format!("/api/admin/devices/{id}/commands"),
+            &[("authorization", &format!("Bearer {jwt}"))],
+            None,
+        )
+        .await;
+        assert_eq!(status, 200);
+        let c = &body["commands"][0];
+        assert_eq!(c["status"], "acked");
+        assert_eq!(c["ok"], true);
+        assert_eq!(c["result"], "done");
+        assert!(c["delivered_at"].as_i64().unwrap() > 0);
+        assert!(c["acked_at"].as_i64().unwrap() > 0);
+    }
+
+    #[tokio::test]
+    async fn command_ack_false_marks_failed() {
+        let state = test_state(3600);
+        let app = build_app(state.clone());
+        let jwt = auth_jwt(&state);
+        let (id, token) = create_test_device(&app, &jwt, "cmd-02").await;
+        let (_, body) =
+            create_test_command(&app, &jwt, id, serde_json::json!({ "action": "fail-me" })).await;
+        let cmd_id = body["id"].as_i64().unwrap();
+        call(
+            app.clone(),
+            "GET",
+            "/api/device/commands",
+            &[("x-device-token", &token)],
+            None,
+        )
+        .await;
+        let (status, body) = call(
+            app.clone(),
+            "POST",
+            &format!("/api/device/commands/{cmd_id}/ack"),
+            &[
+                ("x-device-token", &token),
+                ("content-type", "application/json"),
+            ],
+            Some(r#"{"ok":false,"result":"khong the thuc hien"}"#),
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(body["status"], "failed");
+        let (_, body) = call(
+            app,
+            "GET",
+            &format!("/api/admin/devices/{id}/commands"),
+            &[("authorization", &format!("Bearer {jwt}"))],
+            None,
+        )
+        .await;
+        assert_eq!(body["commands"][0]["status"], "failed");
+        assert_eq!(body["commands"][0]["ok"], false);
+    }
+
+    #[tokio::test]
+    async fn command_auth_and_validation() {
+        let state = test_state(3600);
+        let app = build_app(state.clone());
+        let jwt = auth_jwt(&state);
+        let (id, token) = create_test_device(&app, &jwt, "cmd-03").await;
+
+        // Admin tạo command cho device không tồn tại → 404
+        let (status, _) =
+            create_test_command(&app, &jwt, 999999, serde_json::json!({ "action": "x" })).await;
+        assert_eq!(status, 404);
+
+        // Action rỗng → 400
+        let (status, _) =
+            create_test_command(&app, &jwt, id, serde_json::json!({ "action": "   " })).await;
+        assert_eq!(status, 400);
+
+        // Admin route commands không JWT → 401
+        let (status, _) = call(
+            app.clone(),
+            "GET",
+            &format!("/api/admin/devices/{id}/commands"),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(status, 401);
+
+        // Device poll: thiếu header → 401; token sai → 401
+        let (status, _) = call(app.clone(), "GET", "/api/device/commands", &[], None).await;
+        assert_eq!(status, 401);
+        let (status, _) = call(
+            app.clone(),
+            "GET",
+            "/api/device/commands",
+            &[("x-device-token", "sai")],
+            None,
+        )
+        .await;
+        assert_eq!(status, 401);
+
+        // Device không ack được command của device khác: 2 device, poll lẫn nhau
+        let (_, t2) = create_test_device(&app, &jwt, "cmd-03b").await;
+        let (_, body) =
+            create_test_command(&app, &jwt, id, serde_json::json!({ "action": "secret" })).await;
+        let cmd_id = body["id"].as_i64().unwrap();
+        call(
+            app.clone(),
+            "GET",
+            "/api/device/commands",
+            &[("x-device-token", &token)],
+            None,
+        )
+        .await;
+        // Device 2 ack command của device 1 → 404
+        let (status, _) = call(
+            app,
+            "POST",
+            &format!("/api/device/commands/{cmd_id}/ack"),
+            &[
+                ("x-device-token", &t2),
+                ("content-type", "application/json"),
+            ],
+            Some(r#"{"ok":true}"#),
+        )
+        .await;
+        assert_eq!(status, 404);
+    }
+
+    #[tokio::test]
+    async fn command_expired_by_ttl() {
+        let state = test_state(3600);
+        let app = build_app(state.clone());
+        let jwt = auth_jwt(&state);
+        let (id, token) = create_test_device(&app, &jwt, "cmd-04").await;
+        let (_, body) =
+            create_test_command(&app, &jwt, id, serde_json::json!({ "action": "slow" })).await;
+        let cmd_id = body["id"].as_i64().unwrap();
+        // Co created_at về quá hạn (mô phỏng TTL 0: mọi lệnh tạo trước now-1 đều expired)
+        state
+            .db
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE device_commands SET created_at = created_at - 10000 WHERE id = ?1",
+                rusqlite::params![cmd_id],
+            )
+            .unwrap();
+        // Poll với TTL mặc định 300 → lệnh đã quá hạn → expired, không trả về
+        // (test chạy không cần env; dùng db trực tiếp để check status)
+        call(
+            app.clone(),
+            "GET",
+            "/api/device/commands",
+            &[("x-device-token", &token)],
+            None,
+        )
+        .await;
+        let st: String = state
+            .db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT status FROM device_commands WHERE id = ?1",
+                rusqlite::params![cmd_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(st, "expired");
+        // Ack command expired → 404
+        let (status, _) = call(
+            app,
+            "POST",
+            &format!("/api/device/commands/{cmd_id}/ack"),
+            &[
+                ("x-device-token", &token),
+                ("content-type", "application/json"),
+            ],
+            Some(r#"{"ok":true}"#),
+        )
+        .await;
+        assert_eq!(status, 404);
+    }
+
+    #[tokio::test]
+    async fn delete_device_cascades_commands() {
+        let state = test_state(3600);
+        let app = build_app(state.clone());
+        let jwt = auth_jwt(&state);
+        let (id, _token) = create_test_device(&app, &jwt, "cmd-05").await;
+        create_test_command(&app, &jwt, id, serde_json::json!({ "action": "reboot" })).await;
+        call(
+            app.clone(),
+            "DELETE",
+            &format!("/api/admin/devices/{id}"),
+            &[("authorization", &format!("Bearer {jwt}"))],
+            None,
+        )
+        .await;
+        let n_cmd: i64 = state
+            .db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM device_commands WHERE device_id = ?1",
+                rusqlite::params![id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n_cmd, 0);
     }
 
     #[tokio::test]

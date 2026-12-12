@@ -17,6 +17,7 @@ export JWT_SECRET="${JWT_SECRET:-smoke-test-secret-0123456789}"
 export ADMIN_USER=admin ADMIN_PASS="ChaoRust2024!"
 export DATABASE_URL="$PWD/data/verify-app.db"
 export LOGIN_WINDOW_SECS=3                  # rút ngắn cửa sổ rate-limit để verify không phải sleep 60s
+export COMMAND_TTL_SECS=1                   # command hết hạn sau 1s để verify case expired nhanh
 rm -f "$DATABASE_URL"
 
 PASS=0; FAIL=0
@@ -223,6 +224,53 @@ code=$(curl -s -o /dev/null -w "%{http_code}" "$BASE/api/admin/devices" -H "Auth
 [ "$code" = "200" ]; check "GET /api/admin/devices có JWT -> 200" $?
 code=$(curl -s -o /dev/null -w "%{http_code}" "$BASE/api/admin/devices")
 [ "$code" = "401" ]; check "GET /api/admin/devices không JWT -> 401" $?
+
+# 16d. IoT Phase 2 (SPEC §12, ADR 0002): command polling + ack + expired.
+#      Tạo device riêng vì $DEV_ID bên trên đã bị xoá + token đã rotate.
+DEV2=$(curl -s -X POST "$BASE/api/admin/devices" -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" -d '{"name":"cam-bien-verify-2"}')
+DEV2_ID=$(echo "$DEV2" | python3 -c 'import sys,json; print(json.load(sys.stdin)["id"])')
+DEV2_TOKEN=$(echo "$DEV2" | python3 -c 'import sys,json; print(json.load(sys.stdin)["token"])')
+[ -n "$DEV2_ID" ] && [ -n "$DEV2_TOKEN" ]; check "tạo device thứ 2 cho khối command" $?
+
+CMD=$(curl -s -X POST "$BASE/api/admin/devices/$DEV2_ID/commands" -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" -d '{"action":"reboot","params":{"delay":3}}')
+CMD_ID=$(echo "$CMD" | python3 -c 'import sys,json; print(json.load(sys.stdin)["id"])')
+echo "$CMD" | grep -q '"status":"pending"'; check "POST /api/admin/devices/{id}/commands -> 201 pending" $?
+
+body=$(curl -s "$BASE/api/device/commands" -H "X-Device-Token: $DEV2_TOKEN")
+echo "$body" | grep -q '"action":"reboot"'; check "GET /api/device/commands -> nhận lệnh pending" $?
+
+body=$(curl -s "$BASE/api/device/commands" -H "X-Device-Token: $DEV2_TOKEN")
+echo "$body" | grep -qv '"id":'; POLL_EMPTY=$(echo "$body" | python3 -c 'import sys,json; print(len(json.load(sys.stdin)["commands"]))')
+[ "$POLL_EMPTY" = "0" ]; check "poll lần 2 -> hết pending (đã delivered)" $?
+
+code=$(curl -s -o /dev/null -w "%{http_code}" "$BASE/api/device/commands")
+[ "$code" = "401" ]; check "poll không X-Device-Token -> 401" $?
+
+code=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$BASE/api/device/commands/$CMD_ID/ack" \
+  -H "X-Device-Token: $DEV2_TOKEN" -H "Content-Type: application/json" -d '{"ok":true,"result":"done"}')
+[ "$code" = "200" ]; check "POST /api/device/commands/{id}/ack ok=true -> 200" $?
+
+body=$(curl -s "$BASE/api/admin/devices/$DEV2_ID/commands" -H "Authorization: Bearer $TOKEN")
+echo "$body" | grep -q '"status":"acked"' && echo "$body" | grep -q '"result":"done"'; check "GET admin commands -> acked + result" $?
+
+# Expired: gửi lệnh thứ 2, chờ quá TTL 1s rồi poll -> expired, không nhận được
+CMD2=$(curl -s -X POST "$BASE/api/admin/devices/$DEV2_ID/commands" -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" -d '{"action":"late"}')
+CMD2_ID=$(echo "$CMD2" | python3 -c 'import sys,json; print(json.load(sys.stdin)["id"])')
+sleep 2
+body=$(curl -s "$BASE/api/device/commands" -H "X-Device-Token: $DEV2_TOKEN")
+N_LEFT=$(echo "$body" | python3 -c 'import sys,json; print(len(json.load(sys.stdin)["commands"]))')
+[ "$N_LEFT" = "0" ]; check "command quá TTL (COMMAND_TTL_SECS=1) -> expired, không poll được" $?
+
+code=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$BASE/api/device/commands/$CMD2_ID/ack" \
+  -H "X-Device-Token: $DEV2_TOKEN" -H "Content-Type: application/json" -d '{"ok":true}')
+[ "$code" = "404" ]; check "ack command expired -> 404" $?
+
+code=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$BASE/api/admin/devices/999999/commands" \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d '{"action":"x"}')
+[ "$code" = "404" ]; check "gửi command cho device không tồn tại -> 404" $?
 
 # 17. Concurrency (SPEC §2.7): 8 request refresh song song cùng 1 token.
 #     Lưu ý: case 16b vừa làm 127.0.0.1 bị chặn login — chờ hết Retry-After

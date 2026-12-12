@@ -14,6 +14,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - UI console: card "Thiết bị IoT" — tạo device (token 1 lần), danh sách online/offline, xem state, rotate/xoá token.
 - Docs: GLOSSARY nhóm IoT, SPEC Phần II §10–§18, ADR 0001–0003, `docs/iot-draft-spec.md`.
 - verify.sh: 11 case smoke IoT Phase 1 (tổng 37 case); `LOGIN_WINDOW_SECS=3` khi verify.
+- IoT Phase 2 — command polling + ack theo ADR 0002 (SPEC §12): admin gửi lệnh qua `POST /api/admin/devices/:id/commands`, device poll lấy lệnh pending qua `GET /api/device/commands`, ack kết quả qua `POST /api/device/commands/:cmd_id/ack`; vòng đời `pending → delivered → acked/failed`, lazy expire sau `COMMAND_TTL_SECS` (mặc định 300s), xoá device cascade lệnh.
+- UI console: form gửi lệnh (chọn device + action) và danh sách lệnh theo status (pending/delivered/acked/failed/expired) trong card "Thiết bị IoT".
+- verify.sh: 10 case smoke IoT Phase 2 (tổng 47 case); `COMMAND_TTL_SECS=1` khi verify.
+
+### Fixed
+- `create_device` trả `conn.execute()` (số dòng thay đổi) làm id luôn = 1 — chuyển sang `last_insert_rowid()` (bug này khiến device thứ 2 sau khi xoá device 1 bị ghi lệnh nhầm).
 
 ## [0.1.0] - 2026-12-12
 
