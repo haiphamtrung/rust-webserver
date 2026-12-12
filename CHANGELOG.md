@@ -21,8 +21,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - UI console: nút "Đồ thị" trong card device — vẽ polyline telemetry theo từng key trên canvas, có trục thời gian + giá trị min/max.
 - verify.sh: 4 case smoke IoT Phase 3 history (tổng 51 case).
 
+## [0.1.1] - 2026-12-12
+
+### Added
+- IoT Phase 2 — command polling + ack theo ADR 0002 (SPEC §12): admin gửi lệnh qua `POST /api/admin/devices/:id/commands`, device poll qua `GET /api/device/commands`, ack qua `POST /api/device/commands/:cmd_id/ack`; vòng đời `pending → delivered → acked/failed`, lazy expire sau `COMMAND_TTL_SECS` (mặc định 300s); xoá device cascade lệnh.
+- UI console: form gửi lệnh + danh sách lệnh theo status trong card "Thiết bị IoT".
+- IoT Phase 3 — telemetry history + retention (SPEC §14–§15): `GET /api/admin/devices/:id/history` (filter `?key=`, `?limit=` mặc định 500 tối đa 5000, mới nhất trước); task purge nền tokio mỗi 1 giờ theo `TELEMETRY_RETENTION_SECS` (mặc định 2592000, 0 = tắt).
+- UI console: nút "Đồ thị" trong card device — polyline telemetry theo từng key trên canvas.
+- verify.sh: 14 case smoke mới Phase 2+3 (tổng 51 case).
+
 ### Fixed
-- `create_device` trả `conn.execute()` (số dòng thay đổi) làm id luôn = 1 — chuyển sang `last_insert_rowid()` (bug này khiến device thứ 2 sau khi xoá device 1 bị ghi lệnh nhầm).
+- `create_device` dùng `last_insert_rowid()` thay `conn.execute()` (bug id luôn = 1).
 
 ## [0.1.0] - 2026-12-12
 
