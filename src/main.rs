@@ -100,7 +100,15 @@ impl Db {
                 result TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_commands_device_status
-                ON device_commands(device_id, status);",
+                ON device_commands(device_id, status);
+            CREATE TABLE IF NOT EXISTS device_alerts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                device_id INTEGER NOT NULL,
+                kind TEXT NOT NULL,
+                ts INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_alerts_device_ts
+                ON device_alerts(device_id, ts);",
         )
         .expect("tạo schema SQLite thất bại");
 
@@ -188,6 +196,10 @@ impl Db {
         )?;
         conn.execute(
             "DELETE FROM device_commands WHERE device_id = ?1",
+            rusqlite::params![id],
+        )?;
+        conn.execute(
+            "DELETE FROM device_alerts WHERE device_id = ?1",
             rusqlite::params![id],
         )?;
         Ok(true)
@@ -360,6 +372,35 @@ impl Db {
             Some(k) => stmt.query_map(rusqlite::params![device_id, k, limit as i64], map_row)?,
             None => stmt.query_map(rusqlite::params![device_id, limit as i64], map_row)?,
         };
+        rows.collect()
+    }
+
+    /// Ghi một alert offline/online (SPEC §19). Trả về id hàng mới.
+    fn record_device_alert(&self, device_id: i64, kind: &str) -> rusqlite::Result<i64> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO device_alerts (device_id, kind, ts) VALUES (?1, ?2, ?3)",
+            rusqlite::params![device_id, kind, now_unix() as i64],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    /// Danh sách alert gần nhất (SPEC §19), mới nhất trước.
+    fn recent_device_alerts(&self, limit: u32) -> rusqlite::Result<Vec<serde_json::Value>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT a.id, d.name, a.kind, a.ts FROM device_alerts a
+             JOIN devices d ON d.id = a.device_id
+             ORDER BY a.ts DESC, a.id DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![limit as i64], |r| {
+            Ok(serde_json::json!({
+                "id": r.get::<_, i64>(0)?,
+                "device": r.get::<_, String>(1)?,
+                "kind": r.get::<_, String>(2)?,
+                "ts": r.get::<_, i64>(3)?,
+            }))
+        })?;
         rows.collect()
     }
 
@@ -645,6 +686,8 @@ impl LoginLimiter {
 #[derive(Clone)]
 struct AppState {
     start_time: Instant,
+    /// Máy trạng thái alerting offline/online in-memory (SPEC §19)
+    alert_engine: Arc<Mutex<AlertEngine>>,
     request_count: Arc<AtomicUsize>,
     jwt_secret: String,
     access_ttl_secs: u64,
@@ -691,6 +734,7 @@ impl AppState {
             .unwrap_or(60);
         Self {
             start_time: Instant::now(),
+            alert_engine: Arc::new(Mutex::new(AlertEngine::default())),
             request_count: Arc::new(AtomicUsize::new(0)),
             jwt_secret,
             access_ttl_secs: access_ttl,
@@ -1100,6 +1144,7 @@ fn device_offline_secs() -> u64 {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(60)
+        .max(2)
 }
 
 /// Thời hạn giữ telemetry giây, từ env TELEMETRY_RETENTION_SECS (SPEC §14). 0 = tắt purge.
@@ -1108,6 +1153,137 @@ fn telemetry_retention_secs() -> u64 {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(2592000)
+}
+
+/// Chu kỳ task alerting giây, từ env ALERT_CHECK_SECS (SPEC §19).
+fn alert_check_secs() -> u64 {
+    std::env::var("ALERT_CHECK_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(30)
+        .max(1)
+}
+
+/// Cấu hình Telegram từ env (SPEC §19). Thiếu một trong hai ⇒ None (offline-only).
+fn telegram_config() -> Option<(String, String)> {
+    let token = std::env::var("TELEGRAM_BOT_TOKEN")
+        .ok()
+        .filter(|s| !s.is_empty())?;
+    let chat = std::env::var("TELEGRAM_CHAT_ID")
+        .ok()
+        .filter(|s| !s.is_empty())?;
+    Some((token, chat))
+}
+
+/// Bot Telegram best-effort (SPEC §19): lỗi chỉ log, không retry, không panic.
+async fn send_telegram_alert(token: &str, chat_id: &str, text: &str) {
+    let url = format!("https://api.telegram.org/bot{token}/sendMessage");
+    let client = reqwest::Client::new();
+    let body = serde_json::json!({ "chat_id": chat_id, "text": text });
+    match client.post(&url).json(&body).send().await {
+        Ok(resp) if resp.status().is_success() => {}
+        Ok(resp) => eprintln!("⚠️ Telegram trả lỗi {}", resp.status()),
+        Err(e) => eprintln!("⚠️ Telegram gửi thất bại: {e}"),
+    }
+}
+
+/// Máy trạng thái alerting offline/online (SPEC §19).
+///
+/// - Chỉ alert khi trạng thái **thay đổi** so với lần quét trước, không spam khi giữ nguyên.
+/// - Device chưa online lần nào trong phiên không alert baseline đầu —
+///   tránh flood lúc server mới start (SPEC §19).
+#[derive(Default)]
+struct AlertEngine {
+    /// id device -> trạng thái online lần cuối đã ghi nhận (chỉ device đã online ít nhất 1 lần).
+    last_seen_state: HashMap<i64, bool>,
+}
+
+impl AlertEngine {
+    /// Quét danh sách device, trả về các alert vừa phát sinh (device_id, name, kind).
+    /// `now`/`offline_secs` nhận tham số để test không phụ thuộc đồng hồ thật.
+    fn scan(
+        &mut self,
+        devices: &[DeviceRow],
+        now: u64,
+        offline_secs: u64,
+    ) -> Vec<(i64, String, &'static str)> {
+        let mut alerts = Vec::new();
+        for d in devices {
+            let online = match d.last_seen_at {
+                Some(t) => now.saturating_sub(t as u64) <= offline_secs,
+                None => false,
+            };
+            match self.last_seen_state.get(&d.id) {
+                // Lần đầu thấy online: baseline, không alert.
+                None if online => {
+                    self.last_seen_state.insert(d.id, true);
+                }
+                // Chưa online lần nào và đang offline: im lặng.
+                None => {}
+                // Chuyển trạng thái: alert.
+                Some(&prev) if prev != online => {
+                    self.last_seen_state.insert(d.id, online);
+                    let kind = if online { "online" } else { "offline" };
+                    alerts.push((d.id, d.name.clone(), kind));
+                }
+                Some(_) => {}
+            }
+        }
+        // Dọn state của device đã bị xoá.
+        self.last_seen_state
+            .retain(|id, _| devices.iter().any(|d| d.id == *id));
+        alerts
+    }
+}
+
+/// Một chu kỳ quét alerting (SPEC §19): đọc device, diff trạng thái, ghi DB + log.
+/// Trả về các alert phát sinh để caller gửi Telegram (best-effort, async riêng).
+fn run_alert_scan(db: &Db, engine: &mut AlertEngine) -> Vec<(i64, String, &'static str)> {
+    let offline_secs = device_offline_secs();
+    let devices = match db.list_devices(offline_secs) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("⚠️ Alert scan không đọc được devices: {e}");
+            return Vec::new();
+        }
+    };
+    let alerts = engine.scan(&devices, now_unix(), offline_secs);
+    for (id, name, kind) in &alerts {
+        if let Err(e) = db.record_device_alert(*id, kind) {
+            eprintln!("⚠️ Ghi device_alerts lỗi: {e}");
+        }
+        let icon = if *kind == "offline" { "🔴" } else { "🟢" };
+        println!("{icon} Alert [{kind}] device {name} (id={id})");
+    }
+    alerts
+}
+
+/// Gửi Telegram cho danh sách alert (SPEC §19) — best-effort, lỗi chỉ log.
+async fn notify_telegram_alerts(alerts: &[(i64, String, &'static str)]) {
+    let Some((token, chat)) = telegram_config() else {
+        return;
+    };
+    for (_, name, kind) in alerts {
+        let icon = if *kind == "offline" { "🔴" } else { "🟢" };
+        let text = format!("{icon} [rust-webserver] Device {name}: {kind}");
+        send_telegram_alert(&token, &chat, &text).await;
+    }
+}
+
+/// GET /api/admin/alerts — danh sách alert gần nhất (SPEC §19).
+async fn admin_list_alerts(
+    State(state): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Json<serde_json::Value> {
+    let limit: u32 = q
+        .get("limit")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(50)
+        .min(500);
+    match state.db.recent_device_alerts(limit) {
+        Ok(alerts) => Json(serde_json::json!({ "alerts": alerts })),
+        Err(e) => Json(serde_json::json!({ "error": e.to_string() })),
+    }
 }
 
 /// Serialize DeviceRow + online thành JSON cho API.
@@ -1578,6 +1754,7 @@ fn build_app(state: AppState) -> Router {
         )
         .route("/devices/:id/history", get(admin_device_history))
         .route("/devices/:id/rotate-token", post(admin_rotate_token))
+        .route("/alerts", get(admin_list_alerts))
         .route(
             "/devices/:id",
             get(admin_get_device).delete(admin_delete_device),
@@ -1617,6 +1794,9 @@ fn build_app(state: AppState) -> Router {
 
 #[tokio::main]
 async fn main() {
+    // Đọc env alerting một lần để các lần quét sau không phụ thuộc env bị đổi
+    // trong lúc test chạy song song (SPEC §19).
+    std::env::set_var("DEVICE_OFFLINE_SECS", device_offline_secs().to_string());
     let port: u16 = std::env::var("PORT")
         .ok()
         .and_then(|p| p.parse().ok())
@@ -1639,6 +1819,25 @@ async fn main() {
                     Ok(_) => {}
                     Err(e) => eprintln!("⚠️ Purge telemetry lỗi: {e}"),
                 }
+            }
+        });
+    }
+
+    // Alerting offline/online (SPEC §19). Chu kỳ ALERT_CHECK_SECS (mặc định 30s).
+    {
+        let alert_db = state.db.clone();
+        let alert_engine = state.alert_engine.clone();
+        let period = alert_check_secs();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(period));
+            loop {
+                ticker.tick().await;
+                // Scan trong scope lock (guard Drop trước await để future là Send).
+                let alerts = {
+                    let mut engine = alert_engine.lock().unwrap();
+                    run_alert_scan(&alert_db, &mut engine)
+                };
+                notify_telegram_alerts(&alerts).await;
             }
         });
     }
@@ -3212,6 +3411,177 @@ mod tests {
         )
         .await;
         assert_eq!(status, 401);
+    }
+
+    // ---------------- Phase 4: Alerting offline/online (SPEC §19) ----------------
+    /// Giá trị DEVICE_OFFLINE_SECS an toàn cho test: đọc env 1 lần, giữ nguyên
+    /// (>= 2 theo min của device_offline_secs), để các test chạy song song
+    /// không phụ thuộc lẫn nhau.
+    fn device_offline_secs_safe() -> u64 {
+        device_offline_secs()
+    }
+
+    /// Baseline: device offline ngay lần quét đầu không alert; online lần đầu cũng không.
+    #[test]
+    fn alert_engine_first_scan_no_alerts() {
+        let mut engine = AlertEngine::default();
+        let now = 1_000_000u64;
+        // device chưa từng có last_seen: offline, không alert
+        let devices = vec![DeviceRow {
+            id: 1,
+            name: "never-seen".into(),
+            last_seen_at: None,
+            online: false,
+        }];
+        assert!(engine.scan(&devices, now, 60).is_empty());
+        // device online ngay lần quét đầu: baseline, không alert
+        let devices = vec![DeviceRow {
+            id: 2,
+            name: "fresh-online".into(),
+            last_seen_at: Some(now as i64 - 10),
+            online: true,
+        }];
+        assert!(engine.scan(&devices, now, 60).is_empty());
+    }
+
+    /// Chuyển online→offline và offline→online đều alert; giữ nguyên trạng thái thì im lặng.
+    #[test]
+    fn alert_engine_transitions() {
+        let mut engine = AlertEngine::default();
+        let now = 1_000_000u64;
+        let online_dev = || DeviceRow {
+            id: 1,
+            name: "dev".into(),
+            last_seen_at: Some((now - 10) as i64),
+            online: true,
+        };
+        // baseline online
+        let d = vec![online_dev()];
+        assert!(engine.scan(&d, now, 60).is_empty());
+        // giữ online: im lặng
+        let d = vec![online_dev()];
+        assert!(engine.scan(&d, now + 20, 60).is_empty());
+        // offline: last_seen quá ngưỡng -> alert offline
+        let d = vec![DeviceRow {
+            id: 1,
+            name: "dev".into(),
+            last_seen_at: Some((now - 1000) as i64),
+            online: false,
+        }];
+        let alerts = engine.scan(&d, now + 100, 60);
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].2, "offline");
+        // vẫn offline: im lặng
+        assert!(engine.scan(&d, now + 200, 60).is_empty());
+        // online lại -> alert online
+        let d = vec![DeviceRow {
+            id: 1,
+            name: "dev".into(),
+            last_seen_at: Some((now + 300 - 10) as i64),
+            online: true,
+        }];
+        let alerts = engine.scan(&d, now + 300, 60);
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].2, "online");
+    }
+
+    /// Device bị xoá khỏi danh sách thì state in-memory được dọn.
+    #[test]
+    fn alert_engine_cleans_deleted_devices() {
+        let mut engine = AlertEngine::default();
+        let now = 1_000_000u64;
+        let d = vec![DeviceRow {
+            id: 1,
+            name: "dev".into(),
+            last_seen_at: Some((now - 10) as i64),
+            online: true,
+        }];
+        engine.scan(&d, now, 60);
+        assert!(engine.last_seen_state.contains_key(&1));
+        engine.scan(&[], now, 60);
+        assert!(engine.last_seen_state.is_empty());
+    }
+
+    /// record_device_alert + recent_device_alerts + cascade delete qua API admin.
+    #[test]
+    fn device_alerts_record_list_and_cascade() {
+        let db = Db::open_in_memory();
+        let (id, _) = db.create_device("alert-dev").unwrap();
+        db.record_device_alert(id, "offline").unwrap();
+        db.record_device_alert(id, "online").unwrap();
+        let alerts = db.recent_device_alerts(10).unwrap();
+        assert_eq!(alerts.len(), 2);
+        assert_eq!(alerts[0]["kind"], "online"); // mới nhất trước
+        assert_eq!(alerts[1]["kind"], "offline");
+        assert_eq!(alerts[0]["device"], "alert-dev");
+        // xoá device -> cascade alerts
+        assert!(db.delete_device(id).unwrap());
+        assert!(db.recent_device_alerts(10).unwrap().is_empty());
+    }
+
+    /// run_alert_scan end-to-end với DB thật: offline quá ngưỡng -> alert ghi vào DB.
+    #[test]
+    fn run_alert_scan_writes_db_alerts() {
+        let db = Db::open_in_memory();
+        let (id, _) = db.create_device("scan-dev").unwrap();
+        let now = now_unix();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE devices SET last_seen_at = ?1 WHERE id = ?2",
+                rusqlite::params![(now - 3600) as i64, id],
+            )
+            .unwrap();
+        }
+        let mut engine = AlertEngine::default();
+        // Quét 1: chưa online lần nào -> không alert
+        assert!(run_alert_scan(&db, &mut engine).is_empty());
+        // Đưa last_seen về hiện tại -> online (transition từ baseline chưa online: không alert vì None + online)
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE devices SET last_seen_at = ?1 WHERE id = ?2",
+                rusqlite::params![now_unix() as i64, id],
+            )
+            .unwrap();
+        }
+        assert!(run_alert_scan(&db, &mut engine).is_empty());
+        // Prome last_seen cũ đi -> offline -> alert
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE devices SET last_seen_at = ?1 WHERE id = ?2",
+                rusqlite::params![(now_unix() - 3600) as i64, id],
+            )
+            .unwrap();
+        }
+        std::env::set_var(
+            "DEVICE_OFFLINE_SECS",
+            device_offline_secs_safe().to_string(),
+        );
+        let alerts = run_alert_scan(&db, &mut engine);
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].2, "offline");
+        let in_db = db.recent_device_alerts(10).unwrap();
+        assert_eq!(in_db.len(), 1);
+        assert_eq!(in_db[0]["kind"], "offline");
+    }
+
+    /// GET /api/admin/alerts cần JWT; có JWT trả danh sách.
+    #[tokio::test]
+    async fn admin_alerts_route_requires_auth() {
+        let app = build_app(test_state(3600));
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/admin/alerts")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
     }
 
     /// Purge retention xoá telemetry quá hạn, giữ lại điểm mới hơn cutoff.

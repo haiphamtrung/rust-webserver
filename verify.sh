@@ -18,6 +18,8 @@ export ADMIN_USER=admin ADMIN_PASS="ChaoRust2024!"
 export DATABASE_URL="$PWD/data/verify-app.db"
 export LOGIN_WINDOW_SECS=3                  # rút ngắn cửa sổ rate-limit để verify không phải sleep 60s
 export COMMAND_TTL_SECS=1                   # command hết hạn sau 1s để verify case expired nhanh
+export ALERT_CHECK_SECS=1                   # task alerting quét mỗi 1s để verify nhanh
+export DEVICE_OFFLINE_SECS=2                # offline ngưỡng 2s để verify case alert nhanh
 rm -f "$DATABASE_URL"
 
 PASS=0; FAIL=0
@@ -289,6 +291,27 @@ V0=$(echo "$body" | python3 -c 'import sys,json; print(json.load(sys.stdin)["poi
 
 code=$(curl -s -o /dev/null -w "%{http_code}" "$BASE/api/admin/devices/999999/history" -H "Authorization: Bearer $TOKEN")
 [ "$code" = "404" ]; check "history device không tồn tại -> 404" $?
+
+# 16f. IoT Phase 4 (SPEC §19): alerting offline — device online baseline rồi
+#      mất telemetry quá DEVICE_OFFLINE_SECS=2 -> task nền phải ghi alert offline.
+sleep 2  # cho task alerting chạy chu kỳ đầu: baseline online (không alert)
+code=$(curl -s -o /dev/null -w "%{http_code}" "$BASE/api/admin/alerts")
+[ "$code" = "401" ]; check "GET /api/admin/alerts không JWT -> 401" $?
+
+body=$(curl -s "$BASE/api/admin/alerts" -H "Authorization: Bearer $TOKEN")
+N0=$(echo "$body" | python3 -c 'import sys,json; print(len(json.load(sys.stdin)["alerts"]))')
+[ "$N0" = "0" ]; check "baseline: chưa alert nào (device online, không flood)" $?
+
+sleep 4  # device im lặng quá ngưỡng 2s -> task nền phát hiện offline
+# limit=5 để chỉ xét alert gần nhất (dev2 trong 16e có thể alert kèm theo)
+body=$(curl -s "$BASE/api/admin/alerts?limit=5" -H "Authorization: Bearer $TOKEN")
+echo "$body" | grep -q '"kind":"offline"'; check "alert offline xuất hiện khi device hết telemetry" $?
+
+N1=$(echo "$body" | python3 -c 'import sys,json; print(len(json.load(sys.stdin)["alerts"]))')
+sleep 3
+body=$(curl -s "$BASE/api/admin/alerts?limit=5" -H "Authorization: Bearer $TOKEN")
+N2=$(echo "$body" | python3 -c 'import sys,json; print(len(json.load(sys.stdin)["alerts"]))')
+[ "$N1" = "$N2" ]; check "trạng thái giữ nguyên -> không alert lặp lại" $?
 
 # 17. Concurrency (SPEC §2.7): 8 request refresh song song cùng 1 token.
 #     Lưu ý: case 16b vừa làm 127.0.0.1 bị chặn login — chờ hết Retry-After

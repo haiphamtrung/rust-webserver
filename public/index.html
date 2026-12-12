@@ -44,6 +44,17 @@
       margin-bottom: var(--space);
     }
     .card h2 { font-size: 1.05rem; margin-bottom: 12px; }
+    .badge {
+      display: inline-block;
+      font-size: 0.72rem;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      padding: 2px 8px;
+      border-radius: 999px;
+      margin-left: 6px;
+      vertical-align: middle;
+    }
+    .badge.offline { background: rgba(242,139,130,0.15); color: var(--err); border: 1px solid var(--err); }
 
     label { display: block; font-weight: 600; margin-bottom: 6px; }
     .field { margin-bottom: var(--space); }
@@ -171,6 +182,7 @@
       <button type="submit" id="device-btn">Tạo thiết bị</button>
     </form>
     <div class="token-box hidden" id="device-token-box" aria-label="Device token (hiển thị 1 lần)"></div>
+    <p class="status" id="alert-summary" role="status"></p>
     <ul id="device-list" aria-live="polite" style="list-style:none; margin-top:12px;"></ul>
     <form id="command-form" novalidate style="margin-top:12px; display:flex; gap:8px; flex-wrap:wrap; align-items:end;">
       <div class="field" style="min-width:120px;">
@@ -366,8 +378,9 @@
       const dot = d.online ? "🟢" : "⚪";
       const seen = d.last_seen_at ? new Date(d.last_seen_at * 1000).toLocaleTimeString() : "chưa có";
       li.innerHTML =
-        '<span>' + dot + " <strong>" + escapeHtml(d.name) + "</strong> · " +
-        (d.online ? "online" : "offline") + " · cuối: " + seen + "</span>";
+        '<span>' + dot + " <strong>" + escapeHtml(d.name) + "</strong>" +
+        (d.online ? "" : ' <span class="badge offline">OFFLINE</span>') +
+        " · cuối: " + seen + "</span>";
       const btns = document.createElement("span");
       const stateBtn = document.createElement("button");
       stateBtn.type = "button"; stateBtn.className = "secondary"; stateBtn.textContent = "State";
@@ -396,7 +409,20 @@
       li.appendChild(btns);
       list.appendChild(li);
     }
+    loadAlertSummary();
     $("device-status").textContent = "";
+  }
+
+  // Badge tóm tắt: đếm alert gần đây theo kind (SPEC §19)
+  async function loadAlertSummary() {
+    const { ok, body } = await api("/api/admin/alerts?limit=50");
+    const el = $("alert-summary");
+    if (!ok) { el.textContent = ""; return; }
+    const alerts = body.alerts || [];
+    if (alerts.length === 0) { el.textContent = ""; return; }
+    const offline = alerts.filter((a) => a.kind === "offline").length;
+    const online = alerts.length - offline;
+    el.textContent = "Alert gần đây: 🔴 " + offline + " offline · 🟢 " + online + " online (50 gần nhất)";
   }
 
   function escapeHtml(s) {
