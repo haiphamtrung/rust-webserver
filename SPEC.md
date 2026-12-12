@@ -10,7 +10,8 @@ Nguồn sự thật của hành vi hệ thống. Mọi test (integration test + 
 |---|---|
 | `GET /` | Trang chủ tĩnh từ `public/index.html` |
 | `GET /health` | Health check: `{"status":"ok","uptime_secs":<u64>,"request_count":<usize>}` |
-| `POST /api/login` | Đăng nhập, trả JWT |
+| `POST /api/login` | Đăng nhập, trả **cặp token** (access + refresh) |
+| `POST /api/auth/refresh` | Đổi refresh token lấy cặp token mới (rotation) |
 
 ### Protected (cần JWT trong header `Authorization: Bearer <token>`)
 
@@ -19,19 +20,34 @@ Nguồn sự thật của hành vi hệ thống. Mọi test (integration test + 
 | `GET /api/hello` | `{"message":"Xin chào <sub> từ Rust webserver!"}` — `<sub>` là username từ claims |
 | `POST /api/echo` | Nhận `{"message":"..."}`, trả `{"echo":"...","received_at_unix":<u64>}` |
 
+### Cặp token từ login / refresh
+
+- `POST /api/login` đúng → `200` `{"access_token":"...","refresh_token":"...","token_type":"Bearer","access_expires_in":<TTL>,"refresh_expires_in":<TTL>}`.
+- `POST /api/auth/refresh` nhận body `{"refresh_token":"..."}` → `200` cùng format cặp token ở trên.
+
 ## 2. Quy tắc xác thực
 
 1. Request tới protected route **không có** header `Authorization: Bearer ...` → `401` JSON `{"error":"thiếu header Authorization: Bearer <token>"}`.
 2. Token sai chữ ký / sai định dạng / **đã hết hạn** → `401` JSON `{"error":"token không hợp lệ hoặc đã hết hạn"}`.
 3. Token hợp lệ → claims (`sub`, `role`, `exp`) được attach vào request extensions; handler dùng được.
-4. `POST /api/login` đúng user/password → `200` `{"token":"...","token_type":"Bearer","expires_in":<TTL>}`.
+4. `POST /api/login` đúng user/password → `200` cặp token (xem §1).
 5. `POST /api/login` sai → `401` JSON `{"error":"sai tên đăng nhập hoặc mật khẩu"}`.
+6. **Phân biệt loại token** qua claim `typ`:
+   - Refresh token KHÔNG được dùng ở protected route (`/api/hello`, `/api/echo`) → `401` `{"error":"sai loại token, cần access token"}`.
+   - Access token KHÔNG được dùng ở `/api/auth/refresh` → `401` `{"error":"sai loại token, cần refresh token"}`.
+7. **Rotation — refresh token dùng một lần**: mỗi refresh token chỉ đổi được đúng 1 lần.
+   - Dùng lần 2 → `401` `{"error":"refresh token đã được sử dụng"}`.
+   - Refresh token hết hạn → `401` `{"error":"token không hợp lệ hoặc đã hết hạn"}`.
+   - Refresh token giả/sai chữ ký → `401` cùng thông báo hết hạn.
 
 ## 3. JWT
 
 - Thuật toán: **HS256**, secret từ env `JWT_SECRET` (≥ 16 ký tự; thiếu ⇒ dùng dev secret + in cảnh báo stderr).
-- Claims: `sub` (username), `role` (mặc định `"user"`), `exp` (unix timestamp).
-- TTL: env `TOKEN_TTL_SECS`, mặc định **3600** (1 giờ).
+- Claims: `sub` (username), `role` (mặc định `"user"`), `exp` (unix timestamp), `typ` (`"access"` hoặc `"refresh"`), `jti` (id duy nhất, chỉ refresh token cần — dùng để chặn token đã dùng).
+- TTL access: env `TOKEN_TTL_SECS`, mặc định **3600** (1 giờ).
+- TTL refresh: env `REFRESH_TTL_SECS`, mặc định **604800** (7 ngày).
+- `leeway = 0` khi kiểm tra `exp` (đã chốt từ trước).
+- **Used-token store**: in-memory (`Mutex<HashSet<jti>>`), refresh token đã dùng được ghi jti vào đây và từ chối mãi đến khi server restart. Production phải dùng store bền (Redis/DB).
 - `role` hiện chưa có route nào tiêu thụ — giữ trong token, chưa enforce.
 
 ## 4. Route `/api/*` không tồn tại
@@ -53,6 +69,7 @@ Nguồn sự thật của hành vi hệ thống. Mọi test (integration test + 
 | `TOKEN_TTL_SECS` | `3600` | Thời hạn token (giây) |
 | `DEMO_USER` | `admin` | Username demo |
 | `DEMO_PASS` | `secret123` | Password demo |
+| `REFRESH_TTL_SECS` | `604800` | Thời hạn refresh token (giây) |
 
 ## 7. Observability
 

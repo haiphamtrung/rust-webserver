@@ -63,10 +63,11 @@ code=$(curl -s -o /dev/null -w "%{http_code}" "$BASE/")
 code=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$BASE/api/login" -H "Content-Type: application/json" -d '{"username":"admin","password":"wrong"}')
 [ "$code" = "401" ]; check "POST /api/login sai mật khẩu -> 401" $?
 
-# 4. POST /api/login đúng -> token
+# 4. POST /api/login đúng -> cặp token
 resp=$(curl -s -X POST "$BASE/api/login" -H "Content-Type: application/json" -d '{"username":"admin","password":"secret123"}')
-TOKEN=$(echo "$resp" | python3 -c 'import sys,json; print(json.load(sys.stdin).get("token",""))')
-[ -n "$TOKEN" ]; check "POST /api/login đúng -> nhận JWT" $?
+TOKEN=$(echo "$resp" | python3 -c 'import sys,json; print(json.load(sys.stdin).get("access_token",""))')
+REFRESH=$(echo "$resp" | python3 -c 'import sys,json; print(json.load(sys.stdin).get("refresh_token",""))')
+[ -n "$TOKEN" ] && [ -n "$REFRESH" ]; check "POST /api/login đúng -> nhận cặp token" $?
 
 # 5. Protected không token -> 401
 body=$(curl -s "$BASE/api/hello")
@@ -106,7 +107,34 @@ code=$(curl -s -o /dev/null -w "%{http_code}" "$BASE/api/khong-ton-tai")
 code=$(curl -s -o /dev/null -w "%{http_code}" "$BASE/trang-chu-bat-ky")
 [ "$code" = "200" ]; check "GET route lạ (non-API) -> fallback 200" $?
 
-# 12. /health không đòi token sau tất cả request trên
+# 12. POST /api/auth/refresh đúng -> cặp token mới
+resp=$(curl -s -X POST "$BASE/api/auth/refresh" -H "Content-Type: application/json" -d "{\"refresh_token\":\"$REFRESH\"}")
+NEW_REFRESH=$(echo "$resp" | python3 -c 'import sys,json; print(json.load(sys.stdin).get("refresh_token",""))')
+[ -n "$NEW_REFRESH" ] && [ "$NEW_REFRESH" != "$REFRESH" ]; check "POST /api/auth/refresh đúng -> cặp token mới" $?
+
+# 13. Dùng lại refresh token cũ (rotation) -> 401
+body=$(curl -s -X POST "$BASE/api/auth/refresh" -H "Content-Type: application/json" -d "{\"refresh_token\":\"$REFRESH\"}")
+echo "$body" | grep -q "đã được sử dụng"; check "refresh token dùng lần 2 -> 401 rotation" $?
+
+# 14. Refresh token hết hạn -> 401
+EXPIRED_RT=$(python3 - "$JWT_SECRET" <<'PYEOF'
+import sys, json, hmac, hashlib, base64, time
+secret = sys.argv[1].encode()
+def b64(d): return base64.urlsafe_b64encode(d).rstrip(b"=")
+header = b64(json.dumps({"alg":"HS256","typ":"JWT"}).encode())
+claims = b64(json.dumps({"sub":"admin","role":"user","exp":int(time.time())-60,"typ":"refresh","jti":"jti-verify-exp"}).encode())
+sig = b64(hmac.new(secret, header+b"."+claims, hashlib.sha256).digest())
+print((header+b"."+claims+b"."+sig).decode())
+PYEOF
+)
+body=$(curl -s -X POST "$BASE/api/auth/refresh" -H "Content-Type: application/json" -d "{\"refresh_token\":\"$EXPIRED_RT\"}")
+echo "$body" | grep -q "hết hạn\|không hợp lệ"; check "refresh token hết hạn -> 401" $?
+
+# 15. Dùng refresh token ở protected route -> 401 sai loại
+body=$(curl -s "$BASE/api/hello" -H "Authorization: Bearer $NEW_REFRESH")
+echo "$body" | grep -q "sai loại token"; check "refresh token gọi protected -> 401 sai loại" $?
+
+# 16. /health không đòi token sau tất cả request trên
 code=$(curl -s -o /dev/null -w "%{http_code}" "$BASE/health")
 [ "$code" = "200" ]; check "GET /health vẫn public sau mọi test" $?
 

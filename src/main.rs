@@ -10,8 +10,12 @@ use axum::body::Body;
 use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, Validation};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+/// Counter toàn cục cho jti refresh token
+static JTI_COUNTER: AtomicU64 = AtomicU64::new(0);
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
@@ -27,26 +31,41 @@ struct AppState {
     start_time: Instant,
     request_count: Arc<AtomicUsize>,
     jwt_secret: String,
-    token_ttl_secs: u64,
+    access_ttl_secs: u64,
+    refresh_ttl_secs: u64,
+    /// jti của các refresh token đã dùng (rotation: dùng 1 lần). Production phải dùng store bền.
+    used_refresh_jti: Arc<Mutex<HashSet<String>>>,
 }
 
 impl AppState {
     fn new() -> Self {
-        Self::with_secret(
+        Self::with_secret_and_refresh(
             resolve_jwt_secret(),
             std::env::var("TOKEN_TTL_SECS")
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(3600),
+            std::env::var("REFRESH_TTL_SECS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(604800),
         )
     }
 
-    fn with_secret(jwt_secret: String, token_ttl_secs: u64) -> Self {
+    /// Alias tiện cho test: chỉ đặt TTL access, refresh mặc định 7 ngày.
+    #[cfg(test)]
+    fn with_secret(jwt_secret: String, access_ttl_secs: u64) -> Self {
+        Self::with_secret_and_refresh(jwt_secret, access_ttl_secs, 604800)
+    }
+
+    fn with_secret_and_refresh(jwt_secret: String, access_ttl: u64, refresh_ttl: u64) -> Self {
         Self {
             start_time: Instant::now(),
             request_count: Arc::new(AtomicUsize::new(0)),
             jwt_secret,
-            token_ttl_secs,
+            access_ttl_secs: access_ttl,
+            refresh_ttl_secs: refresh_ttl,
+            used_refresh_jti: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 }
@@ -69,9 +88,11 @@ fn resolve_jwt_secret() -> String {
 /// Claims bên trong JWT
 #[derive(Serialize, Deserialize, Debug, Clone)]
 struct Claims {
-    sub: String,  // username
-    role: String, // vai trò (vd: "user", "admin")
-    exp: usize,   // hết hạn (unix timestamp)
+    sub: String,        // username
+    role: String,       // vai trò (vd: "user", "admin")
+    exp: usize,         // hết hạn (unix timestamp)
+    typ: Option<String>, // "access" | "refresh"
+    jti: Option<String>, // id duy nhất (refresh token dùng để chống dùng lại)
 }
 
 #[derive(Deserialize)]
@@ -81,18 +102,79 @@ struct LoginRequest {
 }
 
 #[derive(Serialize)]
-struct LoginResponse {
-    token: String,
+struct TokenPairResponse {
+    access_token: String,
+    refresh_token: String,
     token_type: &'static str,
-    expires_in: u64,
+    access_expires_in: u64,
+    refresh_expires_in: u64,
 }
 
-/// POST /api/login — đăng nhập nhận user/password demo, trả JWT
+fn encode_token(secret: &str, claims: &Claims) -> Result<String, jsonwebtoken::errors::Error> {
+    encode(
+        &Header::default(),
+        claims,
+        &EncodingKey::from_secret(secret.as_bytes()),
+    )
+}
+
+/// Phát hành cặp access + refresh token cho một username (SPEC §1, §3).
+fn issue_token_pair(state: &AppState, username: &str) -> Result<TokenPairResponse, jsonwebtoken::errors::Error> {
+    let now = now_unix();
+    let access = encode_token(
+        &state.jwt_secret,
+        &Claims {
+            sub: username.to_string(),
+            role: "user".to_string(),
+            exp: (now + state.access_ttl_secs) as usize,
+            typ: Some("access".to_string()),
+            jti: None,
+        },
+    )?;
+    let refresh = encode_token(
+        &state.jwt_secret,
+        &Claims {
+            sub: username.to_string(),
+            role: "user".to_string(),
+            exp: (now + state.refresh_ttl_secs) as usize,
+            typ: Some("refresh".to_string()),
+            // jti phải duy nhất tuyệt đối: thêm nanos + counter chống trùng
+            // khi hai token được phát hành trong cùng một giây
+            jti: Some(format!(
+                "{}-{}-{}",
+                username,
+                now,
+                JTI_COUNTER.fetch_add(1, Ordering::Relaxed)
+            )),
+        },
+    )?;
+    Ok(TokenPairResponse {
+        access_token: access,
+        refresh_token: refresh,
+        token_type: "Bearer",
+        access_expires_in: state.access_ttl_secs,
+        refresh_expires_in: state.refresh_ttl_secs,
+    })
+}
+
+/// Giải mã token với leeway = 0 (SPEC §3).
+fn decode_token(secret: &str, token: &str) -> Result<Claims, jsonwebtoken::errors::Error> {
+    let mut validation = Validation::default();
+    validation.leeway = 0;
+    decode(
+        token,
+        &DecodingKey::from_secret(secret.as_bytes()),
+        &validation,
+    )
+    .map(|d| d.claims)
+}
+
+/// POST /api/login — đăng nhập nhận user/password demo, trả cặp JWT
 /// (Demo: hardcoded user. Thực tế nên kiểm tra qua DB.)
 async fn login(
     State(state): State<AppState>,
     Json(payload): Json<LoginRequest>,
-) -> Result<Json<LoginResponse>, (StatusCode, Json<serde_json::Value>)> {
+) -> Result<Json<TokenPairResponse>, (StatusCode, Json<serde_json::Value>)> {
     // User demo — đọc từ env hoặc dùng mặc định
     let demo_user = std::env::var("DEMO_USER").unwrap_or_else(|_| "admin".to_string());
     let demo_pass = std::env::var("DEMO_PASS").unwrap_or_else(|_| "secret123".to_string());
@@ -104,30 +186,59 @@ async fn login(
         ));
     }
 
-    let expires_at = now_unix() + state.token_ttl_secs;
-    let claims = Claims {
-        sub: payload.username.clone(),
-        role: "user".to_string(),
-        exp: expires_at as usize,
-    };
-
-    let token = encode(
-        &Header::default(),
-        &claims,
-        &EncodingKey::from_secret(state.jwt_secret.as_bytes()),
-    )
-    .map_err(|e| {
+    issue_token_pair(&state, &payload.username).map(Json).map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": e.to_string() })),
         )
-    })?;
+    })
+}
 
-    Ok(Json(LoginResponse {
-        token,
-        token_type: "Bearer",
-        expires_in: state.token_ttl_secs,
-    }))
+#[derive(Deserialize)]
+struct RefreshRequest {
+    refresh_token: String,
+}
+
+/// POST /api/auth/refresh — đổi refresh token lấy cặp token mới (SPEC §2.7, §3).
+/// Rotation: refresh token dùng 1 lần; dùng lại -> 401.
+async fn refresh(
+    State(state): State<AppState>,
+    Json(payload): Json<RefreshRequest>,
+) -> Response {
+    // 1. Giải mã + kiểm tra hết hạn
+    let claims = match decode_token(&state.jwt_secret, &payload.refresh_token) {
+        Ok(c) => c,
+        Err(_) => {
+            return unauthorized("token không hợp lệ hoặc đã hết hạn");
+        }
+    };
+
+    // 2. Đúng loại refresh token
+    if claims.typ.as_deref() != Some("refresh") {
+        return unauthorized("sai loại token, cần refresh token");
+    }
+
+    // 3. Rotation: token đã dùng -> từ chối
+    let jti = match claims.jti {
+        Some(j) => j,
+        None => return unauthorized("refresh token thiếu jti"),
+    };
+    let mut used = state.used_refresh_jti.lock().unwrap();
+    if used.contains(&jti) {
+        return unauthorized("refresh token đã được sử dụng");
+    }
+    used.insert(jti);
+    drop(used);
+
+    // 4. Phát cặp token mới
+    match issue_token_pair(&state, &claims.sub) {
+        Ok(pair) => Json(pair).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
 }
 
 /// Middleware xác thực JWT cho nhóm route /api.
@@ -151,18 +262,15 @@ async fn require_auth(
     };
 
     // Giải mã & xác thực chữ ký + hết hạn
-    // leeway = 0: token hết hạn phải bị từ chối ngay, không chấp nhận dung sai
-    let mut validation = Validation::default();
-    validation.leeway = 0;
-    match decode::<Claims>(
-        &token,
-        &DecodingKey::from_secret(state.jwt_secret.as_bytes()),
-        &validation,
-    ) {
-        Ok(data) => {
+    match decode_token(&state.jwt_secret, &token) {
+        Ok(claims) => {
+            // Chỉ access token mới được gọi protected route (SPEC §2.6)
+            if claims.typ.as_deref() != Some("access") {
+                return unauthorized("sai loại token, cần access token");
+            }
             // Attach claims vào request để handler sau này dùng được
             let mut req = request;
-            req.extensions_mut().insert(data.claims);
+            req.extensions_mut().insert(claims);
             next.run(req).await
         }
         Err(_) => unauthorized("token không hợp lệ hoặc đã hết hạn"),
@@ -265,8 +373,10 @@ fn build_app(state: AppState) -> Router {
     // Static files: phục vụ thư mục ./public (fallback về index.html)
     let static_files = ServeDir::new("public").fallback(ServeFile::new("public/index.html"));
 
-    // Nhóm route công khai: login không cần token
-    let public_routes = Router::new().route("/login", post(login));
+    // Nhóm route công khai: login + refresh không cần token
+    let public_routes = Router::new()
+        .route("/login", post(login))
+        .route("/auth/refresh", post(refresh));
 
     // Nhóm route cần JWT
     let protected_routes = Router::new()
@@ -333,18 +443,28 @@ mod tests {
         AppState::with_secret(TEST_SECRET.to_string(), ttl)
     }
 
-    /// Tạo token tự ký với exp tuỳ ý (dùng cho case hết hạn / hợp lệ).
-    fn make_token(secret: &str, sub: &str, exp: usize) -> String {
+    /// Tạo token tự ký với exp/typ/jti tuỳ ý.
+    fn make_token(secret: &str, sub: &str, exp: usize, typ: &str, jti: Option<&str>) -> String {
         encode(
             &Header::default(),
             &Claims {
                 sub: sub.to_string(),
                 role: "user".to_string(),
                 exp,
+                typ: Some(typ.to_string()),
+                jti: jti.map(|s| s.to_string()),
             },
             &EncodingKey::from_secret(secret.as_bytes()),
         )
         .unwrap()
+    }
+
+    fn access_token(secret: &str, ttl: u64) -> String {
+        make_token(secret, "admin", (now_unix() + ttl) as usize, "access", None)
+    }
+
+    fn refresh_token(secret: &str, ttl: u64, jti: &str) -> String {
+        make_token(secret, "admin", (now_unix() + ttl) as usize, "refresh", Some(jti))
     }
 
     async fn call(app: Router, method: &str, uri: &str, headers: &[(&str, &str)], body: Option<&str>) -> (u16, serde_json::Value) {
@@ -397,11 +517,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn login_ok_returns_bearer_token_and_ttl() {
+    async fn login_ok_returns_token_pair_and_ttls() {
         // login đọc DEMO_USER/DEMO_PASS từ env — set chắc chắn trong test này
         std::env::set_var("DEMO_USER", "admin");
         std::env::set_var("DEMO_PASS", "secret123");
-        let app = build_app(test_state(7200));
+        let state = AppState::with_secret_and_refresh(TEST_SECRET.to_string(), 7200, 99999);
+        let app = build_app(state);
         let (status, body) = call(
             app,
             "POST",
@@ -412,8 +533,11 @@ mod tests {
         .await;
         assert_eq!(status, 200);
         assert_eq!(body["token_type"], "Bearer");
-        assert_eq!(body["expires_in"], 7200);
-        assert!(body["token"].as_str().unwrap().split('.').count() == 3);
+        assert_eq!(body["access_expires_in"], 7200);
+        assert_eq!(body["refresh_expires_in"], 99999);
+        assert_eq!(body["access_token"].as_str().unwrap().split('.').count(), 3);
+        assert_eq!(body["refresh_token"].as_str().unwrap().split('.').count(), 3);
+        assert_ne!(body["access_token"], body["refresh_token"]);
     }
 
     // --- Protected routes: thiếu / sai token -------------------------------
@@ -437,7 +561,7 @@ mod tests {
 
     #[tokio::test]
     async fn protected_with_token_signed_by_wrong_secret_returns_401() {
-        let token = make_token("another-secret-0123456789abcdef", "admin", now_unix() as usize + 3600);
+        let token = make_token("another-secret-0123456789abcdef", "admin", (now_unix() + 3600) as usize, "access", None);
         let auth = format!("Bearer {token}");
         let app = build_app(test_state(3600));
         let headers = [("authorization", auth.as_str())];
@@ -448,7 +572,7 @@ mod tests {
     #[tokio::test]
     async fn expired_token_returns_401() {
         // exp ở quá khứ — không cần sleep, không phụ thuộc đồng hồ
-        let expired = make_token(TEST_SECRET, "admin", (now_unix() - 60) as usize);
+        let expired = make_token(TEST_SECRET, "admin", (now_unix() - 60) as usize, "access", None);
         let auth = format!("Bearer {expired}");
         let app = build_app(test_state(3600));
         let headers = [("authorization", auth.as_str())];
@@ -457,11 +581,23 @@ mod tests {
         assert_eq!(body["error"], "token không hợp lệ hoặc đã hết hạn");
     }
 
+    #[tokio::test]
+    async fn refresh_token_rejected_on_protected_route() {
+        // SPEC §2.6: refresh token không được dùng làm access token
+        let rt = refresh_token(TEST_SECRET, 3600, "jti-rt-1");
+        let auth = format!("Bearer {rt}");
+        let app = build_app(test_state(3600));
+        let headers = [("authorization", auth.as_str())];
+        let (status, body) = call(app, "GET", "/api/hello", &headers, None).await;
+        assert_eq!(status, 401);
+        assert_eq!(body["error"], "sai loại token, cần access token");
+    }
+
     // --- Protected routes: token hợp lệ ------------------------------------
 
     #[tokio::test]
     async fn hello_with_valid_token_returns_username_from_claims() {
-        let token = make_token(TEST_SECRET, "admin", (now_unix() + 3600) as usize);
+        let token = access_token(TEST_SECRET, 3600);
         let auth = format!("Bearer {token}");
         let app = build_app(test_state(3600));
         let headers = [("authorization", auth.as_str())];
@@ -472,7 +608,7 @@ mod tests {
 
     #[tokio::test]
     async fn echo_with_valid_token_returns_message_and_timestamp() {
-        let token = make_token(TEST_SECRET, "admin", (now_unix() + 3600) as usize);
+        let token = access_token(TEST_SECRET, 3600);
         let auth = format!("Bearer {token}");
         let app = build_app(test_state(3600));
         let mut headers = json_headers();
@@ -488,6 +624,67 @@ mod tests {
         assert_eq!(status, 200);
         assert_eq!(body["echo"], "xin chao");
         assert!(body["received_at_unix"].as_u64().unwrap() > 0);
+    }
+
+    // --- Refresh token (SPEC §2.7) ------------------------------------------
+
+    #[tokio::test]
+    async fn refresh_with_valid_token_returns_new_pair() {
+        let rt = refresh_token(TEST_SECRET, 3600, "jti-ok-1");
+        let state = test_state(3600);
+        let app = build_app(state.clone());
+        let body = format!(r#"{{"refresh_token":"{rt}"}}"#);
+        let (status, resp) = call(app, "POST", "/api/auth/refresh", &json_headers(), Some(&body)).await;
+        assert_eq!(status, 200);
+        assert!(resp["access_token"].as_str().unwrap().split('.').count() == 3);
+        assert!(resp["refresh_token"].as_str().unwrap().split('.').count() == 3);
+        // cặp token mới phải khác cặp cũ
+        assert_ne!(resp["refresh_token"].as_str().unwrap(), rt.as_str());
+    }
+
+    #[tokio::test]
+    async fn refresh_token_can_only_be_used_once() {
+        // Rotation (SPEC §2.7): dùng refresh token lần 2 -> 401
+        let rt = refresh_token(TEST_SECRET, 3600, "jti-once-1");
+        let body = format!(r#"{{"refresh_token":"{rt}"}}"#);
+        let state = test_state(3600);
+        let app = build_app(state);
+
+        let (s1, _) = call(app.clone(), "POST", "/api/auth/refresh", &json_headers(), Some(&body)).await;
+        assert_eq!(s1, 200);
+        let (s2, body2) = call(app, "POST", "/api/auth/refresh", &json_headers(), Some(&body)).await;
+        assert_eq!(s2, 401);
+        assert_eq!(body2["error"], "refresh token đã được sử dụng");
+    }
+
+    #[tokio::test]
+    async fn refresh_with_expired_token_returns_401() {
+        let expired = make_token(TEST_SECRET, "admin", (now_unix() - 60) as usize, "refresh", Some("jti-exp-1"));
+        let body = format!(r#"{{"refresh_token":"{expired}"}}"#);
+        let app = build_app(test_state(3600));
+        let (status, resp) = call(app, "POST", "/api/auth/refresh", &json_headers(), Some(&body)).await;
+        assert_eq!(status, 401);
+        assert_eq!(resp["error"], "token không hợp lệ hoặc đã hết hạn");
+    }
+
+    #[tokio::test]
+    async fn refresh_with_access_token_returns_401_wrong_type() {
+        // SPEC §2.6: access token không được dùng ở endpoint refresh
+        let at = access_token(TEST_SECRET, 3600);
+        let body = format!(r#"{{"refresh_token":"{at}"}}"#);
+        let app = build_app(test_state(3600));
+        let (status, resp) = call(app, "POST", "/api/auth/refresh", &json_headers(), Some(&body)).await;
+        assert_eq!(status, 401);
+        assert_eq!(resp["error"], "sai loại token, cần refresh token");
+    }
+
+    #[tokio::test]
+    async fn refresh_with_garbage_token_returns_401() {
+        let body = r#"{"refresh_token":"fake.token.here"}"#;
+        let app = build_app(test_state(3600));
+        let (status, resp) = call(app, "POST", "/api/auth/refresh", &json_headers(), Some(body)).await;
+        assert_eq!(status, 401);
+        assert_eq!(resp["error"], "token không hợp lệ hoặc đã hết hạn");
     }
 
     // --- 404 JSON cho /api/* lạ (SPEC §4) ----------------------------------
@@ -520,4 +717,3 @@ mod tests {
         assert_eq!(state.request_count.load(Ordering::Relaxed), before + 2);
     }
 }
-
