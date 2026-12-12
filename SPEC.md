@@ -12,6 +12,7 @@ Nguồn sự thật của hành vi hệ thống. Mọi test (integration test + 
 | `GET /health` | Health check: `{"status":"ok","uptime_secs":<u64>,"request_count":<usize>}` |
 | `POST /api/login` | Đăng nhập, trả **cặp token** (access + refresh) |
 | `POST /api/auth/refresh` | Đổi refresh token lấy cặp token mới (rotation) |
+| `POST /api/auth/logout` | Thu hồi (revoke) refresh token đang gửi lên |
 
 ### Protected (cần JWT trong header `Authorization: Bearer <token>`)
 
@@ -39,6 +40,13 @@ Nguồn sự thật của hành vi hệ thống. Mọi test (integration test + 
    - Dùng lần 2 → `401` `{"error":"refresh token đã được sử dụng"}`.
    - Refresh token hết hạn → `401` `{"error":"token không hợp lệ hoặc đã hết hạn"}`.
    - Refresh token giả/sai chữ ký → `401` cùng thông báo hết hạn.
+8. **Logout / revoke (`POST /api/auth/logout`)** — nhận body `{"refresh_token":"..."}`:
+   - Refresh token hợp lệ (chữ ký OK, chưa hết hạn, `typ=refresh`, chưa thu hồi) → `200` `{"status":"logged_out"}`; `jti` được ghi vào danh sách thu hồi, mọi lần dùng token đó về sau (refresh lẫn logout lại) đều bị từ chối.
+   - Dùng token đã thu hồi để refresh → `401` `{"error":"refresh token đã bị thu hồi"}`.
+   - Dùng token đã thu hồi để logout lại → `401` cùng thông báo trên.
+   - Access token đưa vào logout → `401` `{"error":"sai loại token, cần refresh token"}`.
+   - Token hết hạn/giả → `401` thông báo hết hạn/sai loại như cũ.
+   - **Access token KHÔNG thu hồi ngay** (stateless): vẫn hợp lệ đến khi hết hạn tự nhiên. Đây là trade-off có ý thức — thu hồi access token tức thời đòi denylist mọi access token (đắt) hoặc TTL ngắn. Ghi vào SPEC để không bị coi là bug.
 
 ## 3. JWT
 
@@ -47,7 +55,7 @@ Nguồn sự thật của hành vi hệ thống. Mọi test (integration test + 
 - TTL access: env `TOKEN_TTL_SECS`, mặc định **3600** (1 giờ).
 - TTL refresh: env `REFRESH_TTL_SECS`, mặc định **604800** (7 ngày).
 - `leeway = 0` khi kiểm tra `exp` (đã chốt từ trước).
-- **Used-token store**: in-memory (`Mutex<HashSet<jti>>`), refresh token đã dùng được ghi jti vào đây và từ chối mãi đến khi server restart. Production phải dùng store bền (Redis/DB).
+- **Used/revoked token store**: hai tập `Mutex<HashSet<jti>>` in-memory — `used` (rotation) và `revoked` (logout). Kiểm tra `revoked` trước `used` để trả đúng thông báo lỗi. Từ chối đến khi server restart. Production phải dùng store bền (Redis/DB).
 - `role` hiện chưa có route nào tiêu thụ — giữ trong token, chưa enforce.
 
 ## 4. Route `/api/*` không tồn tại

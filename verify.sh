@@ -116,6 +116,19 @@ NEW_REFRESH=$(echo "$resp" | python3 -c 'import sys,json; print(json.load(sys.st
 body=$(curl -s -X POST "$BASE/api/auth/refresh" -H "Content-Type: application/json" -d "{\"refresh_token\":\"$REFRESH\"}")
 echo "$body" | grep -q "đã được sử dụng"; check "refresh token dùng lần 2 -> 401 rotation" $?
 
+# 13b. Logout rồi dùng token đó để refresh -> 401 đã thu hồi (SPEC §2.8)
+body=$(curl -s -X POST "$BASE/api/auth/logout" -H "Content-Type: application/json" -d "{\"refresh_token\":\"$REFRESH\"}")
+echo "$body" | grep -q '"status":"logged_out"'; check "POST /api/auth/logout -> logged_out" $?
+body=$(curl -s -X POST "$BASE/api/auth/refresh" -H "Content-Type: application/json" -d "{\"refresh_token\":\"$REFRESH\"}")
+echo "$body" | grep -q "đã bị thu hồi"; check "token đã logout dùng refresh -> 401 thu hồi" $?
+body=$(curl -s -X POST "$BASE/api/auth/logout" -H "Content-Type: application/json" -d "{\"refresh_token\":\"$REFRESH\"}")
+echo "$body" | grep -q "đã bị thu hồi"; check "logout lại token đã thu hồi -> 401" $?
+
+# 13c. Logout token khác (vẫn sống) vẫn OK — thu hồi không lan man
+NEW2=$(curl -s -X POST "$BASE/api/auth/refresh" -H "Content-Type: application/json" -d "{\"refresh_token\":\"$NEW_REFRESH\"}" | python3 -c 'import sys,json; print(json.load(sys.stdin).get("refresh_token",""))')
+body=$(curl -s -X POST "$BASE/api/auth/logout" -H "Content-Type: application/json" -d "{\"refresh_token\":\"$NEW2\"}")
+echo "$body" | grep -q '"status":"logged_out"'; check "logout token khác không bị ảnh hưởng" $?
+
 # 14. Refresh token hết hạn -> 401
 EXPIRED_RT=$(python3 - "$JWT_SECRET" <<'PYEOF'
 import sys, json, hmac, hashlib, base64, time

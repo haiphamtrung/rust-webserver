@@ -35,6 +35,8 @@ struct AppState {
     refresh_ttl_secs: u64,
     /// jti của các refresh token đã dùng (rotation: dùng 1 lần). Production phải dùng store bền.
     used_refresh_jti: Arc<Mutex<HashSet<String>>>,
+    /// jti của các refresh token đã bị thu hồi bởi logout (SPEC §2.8)
+    revoked_refresh_jti: Arc<Mutex<HashSet<String>>>,
 }
 
 impl AppState {
@@ -66,6 +68,7 @@ impl AppState {
             access_ttl_secs: access_ttl,
             refresh_ttl_secs: refresh_ttl,
             used_refresh_jti: Arc::new(Mutex::new(HashSet::new())),
+            revoked_refresh_jti: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 }
@@ -199,6 +202,34 @@ struct RefreshRequest {
     refresh_token: String,
 }
 
+/// POST /api/auth/logout — thu hồi refresh token (SPEC §2.8).
+/// Nhận cùng body với refresh: {"refresh_token": "..."}.
+/// Access token không thu hồi ngay (stateless) — SPEC ghi rõ là trade-off.
+async fn logout(State(state): State<AppState>, Json(payload): Json<RefreshRequest>) -> Response {
+    // 1. Giải mã + kiểm tra hết hạn
+    let claims = match decode_token(&state.jwt_secret, &payload.refresh_token) {
+        Ok(c) => c,
+        Err(_) => return unauthorized("token không hợp lệ hoặc đã hết hạn"),
+    };
+
+    // 2. Đúng loại refresh token (access token -> 401 sai loại)
+    if claims.typ.as_deref() != Some("refresh") {
+        return unauthorized("sai loại token, cần refresh token");
+    }
+
+    // 3. Ghi jti vào danh sách thu hồi; logout lại token đã thu hồi -> 401
+    let jti = match claims.jti {
+        Some(j) => j,
+        None => return unauthorized("refresh token thiếu jti"),
+    };
+    if state.revoked_refresh_jti.lock().unwrap().contains(&jti) {
+        return unauthorized("refresh token đã bị thu hồi");
+    }
+    state.revoked_refresh_jti.lock().unwrap().insert(jti);
+
+    Json(serde_json::json!({ "status": "logged_out" })).into_response()
+}
+
 /// POST /api/auth/refresh — đổi refresh token lấy cặp token mới (SPEC §2.7, §3).
 /// Rotation: refresh token dùng 1 lần; dùng lại -> 401.
 async fn refresh(
@@ -218,11 +249,14 @@ async fn refresh(
         return unauthorized("sai loại token, cần refresh token");
     }
 
-    // 3. Rotation: token đã dùng -> từ chối
+    // 3. Kiểm tra revoke (SPEC §2.8) rồi rotation: token đã dùng -> từ chối
     let jti = match claims.jti {
         Some(j) => j,
         None => return unauthorized("refresh token thiếu jti"),
     };
+    if state.revoked_refresh_jti.lock().unwrap().contains(&jti) {
+        return unauthorized("refresh token đã bị thu hồi");
+    }
     let mut used = state.used_refresh_jti.lock().unwrap();
     if used.contains(&jti) {
         return unauthorized("refresh token đã được sử dụng");
@@ -230,7 +264,7 @@ async fn refresh(
     used.insert(jti);
     drop(used);
 
-    // 4. Phát cặp token mới
+    // 4. Phát cặp token mới (SPEC §2.8)
     match issue_token_pair(&state, &claims.sub) {
         Ok(pair) => Json(pair).into_response(),
         Err(e) => (
@@ -373,10 +407,11 @@ fn build_app(state: AppState) -> Router {
     // Static files: phục vụ thư mục ./public (fallback về index.html)
     let static_files = ServeDir::new("public").fallback(ServeFile::new("public/index.html"));
 
-    // Nhóm route công khai: login + refresh không cần token
+    // Nhóm route công khai: login + refresh + logout không cần access token
     let public_routes = Router::new()
         .route("/login", post(login))
-        .route("/auth/refresh", post(refresh));
+        .route("/auth/refresh", post(refresh))
+        .route("/auth/logout", post(logout));
 
     // Nhóm route cần JWT
     let protected_routes = Router::new()
@@ -685,6 +720,71 @@ mod tests {
         let (status, resp) = call(app, "POST", "/api/auth/refresh", &json_headers(), Some(body)).await;
         assert_eq!(status, 401);
         assert_eq!(resp["error"], "token không hợp lệ hoặc đã hết hạn");
+    }
+
+    // --- Logout / revoke (SPEC §2.8) ---------------------------------------
+
+    #[tokio::test]
+    async fn logout_valid_token_returns_logged_out() {
+        let rt = refresh_token(TEST_SECRET, 3600, "jti-logout-1");
+        let body = format!(r#"{{"refresh_token":"{rt}"}}"#);
+        let app = build_app(test_state(3600));
+        let (status, resp) = call(app, "POST", "/api/auth/logout", &json_headers(), Some(&body)).await;
+        assert_eq!(status, 200);
+        assert_eq!(resp["status"], "logged_out");
+    }
+
+    #[tokio::test]
+    async fn revoked_token_cannot_be_used_for_refresh() {
+        // SPEC §2.8: logout rồi dùng token đó để refresh -> 401 đã thu hồi
+        let rt = refresh_token(TEST_SECRET, 3600, "jti-revoke-1");
+        let body = format!(r#"{{"refresh_token":"{rt}"}}"#);
+        let state = test_state(3600);
+        let app = build_app(state.clone());
+
+        let (s1, _) = call(app.clone(), "POST", "/api/auth/logout", &json_headers(), Some(&body)).await;
+        assert_eq!(s1, 200);
+        let (s2, resp) = call(app, "POST", "/api/auth/refresh", &json_headers(), Some(&body)).await;
+        assert_eq!(s2, 401);
+        assert_eq!(resp["error"], "refresh token đã bị thu hồi");
+    }
+
+    #[tokio::test]
+    async fn revoked_token_cannot_be_logged_out_again() {
+        let rt = refresh_token(TEST_SECRET, 3600, "jti-revoke-2");
+        let body = format!(r#"{{"refresh_token":"{rt}"}}"#);
+        let app = build_app(test_state(3600));
+
+        let (s1, _) = call(app.clone(), "POST", "/api/auth/logout", &json_headers(), Some(&body)).await;
+        assert_eq!(s1, 200);
+        let (s2, resp) = call(app, "POST", "/api/auth/logout", &json_headers(), Some(&body)).await;
+        assert_eq!(s2, 401);
+        assert_eq!(resp["error"], "refresh token đã bị thu hồi");
+    }
+
+    #[tokio::test]
+    async fn logout_with_access_token_returns_401_wrong_type() {
+        // SPEC §2.8: access token không thu hồi qua logout này
+        let at = access_token(TEST_SECRET, 3600);
+        let body = format!(r#"{{"refresh_token":"{at}"}}"#);
+        let app = build_app(test_state(3600));
+        let (status, resp) = call(app, "POST", "/api/auth/logout", &json_headers(), Some(&body)).await;
+        assert_eq!(status, 401);
+        assert_eq!(resp["error"], "sai loại token, cần refresh token");
+    }
+
+    #[tokio::test]
+    async fn logout_does_not_affect_other_tokens() {
+        // Thu hồi 1 token không ảnh hưởng token khác cùng user
+        let rt1 = refresh_token(TEST_SECRET, 3600, "jti-iso-1");
+        let rt2 = refresh_token(TEST_SECRET, 3600, "jti-iso-2");
+        let body1 = format!(r#"{{"refresh_token":"{rt1}"}}"#);
+        let body2 = format!(r#"{{"refresh_token":"{rt2}"}}"#);
+        let app = build_app(test_state(3600));
+
+        call(app.clone(), "POST", "/api/auth/logout", &json_headers(), Some(&body1)).await;
+        let (status, _) = call(app, "POST", "/api/auth/refresh", &json_headers(), Some(&body2)).await;
+        assert_eq!(status, 200);
     }
 
     // --- 404 JSON cho /api/* lạ (SPEC §4) ----------------------------------
