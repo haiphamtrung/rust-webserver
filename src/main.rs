@@ -1,3 +1,4 @@
+use axum::body::Body;
 use axum::{
     extract::State,
     http::{HeaderMap, Request, StatusCode},
@@ -6,11 +7,10 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use axum::body::Body;
 use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, Validation};
 use serde::{Deserialize, Serialize};
-use std::net::SocketAddr;
 use std::collections::HashSet;
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -95,9 +95,9 @@ fn resolve_jwt_secret() -> String {
 /// Claims bên trong JWT
 #[derive(Serialize, Deserialize, Debug, Clone)]
 struct Claims {
-    sub: String,        // username
-    role: String,       // vai trò (vd: "user", "admin")
-    exp: usize,         // hết hạn (unix timestamp)
+    sub: String,         // username
+    role: String,        // vai trò (vd: "user", "admin")
+    exp: usize,          // hết hạn (unix timestamp)
     typ: Option<String>, // "access" | "refresh"
     jti: Option<String>, // id duy nhất (refresh token dùng để chống dùng lại)
 }
@@ -126,7 +126,10 @@ fn encode_token(secret: &str, claims: &Claims) -> Result<String, jsonwebtoken::e
 }
 
 /// Phát hành cặp access + refresh token cho một username (SPEC §1, §3).
-fn issue_token_pair(state: &AppState, username: &str) -> Result<TokenPairResponse, jsonwebtoken::errors::Error> {
+fn issue_token_pair(
+    state: &AppState,
+    username: &str,
+) -> Result<TokenPairResponse, jsonwebtoken::errors::Error> {
     let now = now_unix();
     let access = encode_token(
         &state.jwt_secret,
@@ -193,12 +196,14 @@ async fn login(
         ));
     }
 
-    issue_token_pair(&state, &payload.username).map(Json).map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
-    })
+    issue_token_pair(&state, &payload.username)
+        .map(Json)
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+        })
 }
 
 #[derive(Deserialize)]
@@ -242,10 +247,7 @@ async fn logout(State(state): State<AppState>, Json(payload): Json<RefreshReques
 
 /// POST /api/auth/refresh — đổi refresh token lấy cặp token mới (SPEC §2.7, §3).
 /// Rotation: refresh token dùng 1 lần; dùng lại -> 401.
-async fn refresh(
-    State(state): State<AppState>,
-    Json(payload): Json<RefreshRequest>,
-) -> Response {
+async fn refresh(State(state): State<AppState>, Json(payload): Json<RefreshRequest>) -> Response {
     // 1. Giải mã + kiểm tra hết hạn
     let claims = match decode_token(&state.jwt_secret, &payload.refresh_token) {
         Ok(c) => c,
@@ -436,7 +438,9 @@ fn build_app(state: AppState) -> Router {
         .nest(
             "/api",
             // fallback bên trong nest: /api/* lạ -> 404 JSON
-            public_routes.merge(protected_routes).fallback(api_not_found),
+            public_routes
+                .merge(protected_routes)
+                .fallback(api_not_found),
         )
         .route("/health", get(health))
         // Route tĩnh (catch-all)
@@ -479,7 +483,7 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::body::{Body as AxumBody, HttpBody};
+    use axum::body::Body as AxumBody;
     use tower::ServiceExt; // cho .oneshot()
 
     const TEST_SECRET: &str = "test-secret-0123456789abcdef";
@@ -509,10 +513,22 @@ mod tests {
     }
 
     fn refresh_token(secret: &str, ttl: u64, jti: &str) -> String {
-        make_token(secret, "admin", (now_unix() + ttl) as usize, "refresh", Some(jti))
+        make_token(
+            secret,
+            "admin",
+            (now_unix() + ttl) as usize,
+            "refresh",
+            Some(jti),
+        )
     }
 
-    async fn call(app: Router, method: &str, uri: &str, headers: &[(&str, &str)], body: Option<&str>) -> (u16, serde_json::Value) {
+    async fn call(
+        app: Router,
+        method: &str,
+        uri: &str,
+        headers: &[(&str, &str)],
+        body: Option<&str>,
+    ) -> (u16, serde_json::Value) {
         use http_body_util::BodyExt;
         let mut builder = Request::builder().method(method).uri(uri);
         for (k, v) in headers {
@@ -581,7 +597,10 @@ mod tests {
         assert_eq!(body["access_expires_in"], 7200);
         assert_eq!(body["refresh_expires_in"], 99999);
         assert_eq!(body["access_token"].as_str().unwrap().split('.').count(), 3);
-        assert_eq!(body["refresh_token"].as_str().unwrap().split('.').count(), 3);
+        assert_eq!(
+            body["refresh_token"].as_str().unwrap().split('.').count(),
+            3
+        );
         assert_ne!(body["access_token"], body["refresh_token"]);
     }
 
@@ -606,7 +625,13 @@ mod tests {
 
     #[tokio::test]
     async fn protected_with_token_signed_by_wrong_secret_returns_401() {
-        let token = make_token("another-secret-0123456789abcdef", "admin", (now_unix() + 3600) as usize, "access", None);
+        let token = make_token(
+            "another-secret-0123456789abcdef",
+            "admin",
+            (now_unix() + 3600) as usize,
+            "access",
+            None,
+        );
         let auth = format!("Bearer {token}");
         let app = build_app(test_state(3600));
         let headers = [("authorization", auth.as_str())];
@@ -617,7 +642,13 @@ mod tests {
     #[tokio::test]
     async fn expired_token_returns_401() {
         // exp ở quá khứ — không cần sleep, không phụ thuộc đồng hồ
-        let expired = make_token(TEST_SECRET, "admin", (now_unix() - 60) as usize, "access", None);
+        let expired = make_token(
+            TEST_SECRET,
+            "admin",
+            (now_unix() - 60) as usize,
+            "access",
+            None,
+        );
         let auth = format!("Bearer {expired}");
         let app = build_app(test_state(3600));
         let headers = [("authorization", auth.as_str())];
@@ -679,7 +710,14 @@ mod tests {
         let state = test_state(3600);
         let app = build_app(state.clone());
         let body = format!(r#"{{"refresh_token":"{rt}"}}"#);
-        let (status, resp) = call(app, "POST", "/api/auth/refresh", &json_headers(), Some(&body)).await;
+        let (status, resp) = call(
+            app,
+            "POST",
+            "/api/auth/refresh",
+            &json_headers(),
+            Some(&body),
+        )
+        .await;
         assert_eq!(status, 200);
         assert!(resp["access_token"].as_str().unwrap().split('.').count() == 3);
         assert!(resp["refresh_token"].as_str().unwrap().split('.').count() == 3);
@@ -695,19 +733,46 @@ mod tests {
         let state = test_state(3600);
         let app = build_app(state);
 
-        let (s1, _) = call(app.clone(), "POST", "/api/auth/refresh", &json_headers(), Some(&body)).await;
+        let (s1, _) = call(
+            app.clone(),
+            "POST",
+            "/api/auth/refresh",
+            &json_headers(),
+            Some(&body),
+        )
+        .await;
         assert_eq!(s1, 200);
-        let (s2, body2) = call(app, "POST", "/api/auth/refresh", &json_headers(), Some(&body)).await;
+        let (s2, body2) = call(
+            app,
+            "POST",
+            "/api/auth/refresh",
+            &json_headers(),
+            Some(&body),
+        )
+        .await;
         assert_eq!(s2, 401);
         assert_eq!(body2["error"], "refresh token đã được sử dụng");
     }
 
     #[tokio::test]
     async fn refresh_with_expired_token_returns_401() {
-        let expired = make_token(TEST_SECRET, "admin", (now_unix() - 60) as usize, "refresh", Some("jti-exp-1"));
+        let expired = make_token(
+            TEST_SECRET,
+            "admin",
+            (now_unix() - 60) as usize,
+            "refresh",
+            Some("jti-exp-1"),
+        );
         let body = format!(r#"{{"refresh_token":"{expired}"}}"#);
         let app = build_app(test_state(3600));
-        let (status, resp) = call(app, "POST", "/api/auth/refresh", &json_headers(), Some(&body)).await;
+        let (status, resp) = call(
+            app,
+            "POST",
+            "/api/auth/refresh",
+            &json_headers(),
+            Some(&body),
+        )
+        .await;
         assert_eq!(status, 401);
         assert_eq!(resp["error"], "token không hợp lệ hoặc đã hết hạn");
     }
@@ -718,7 +783,14 @@ mod tests {
         let at = access_token(TEST_SECRET, 3600);
         let body = format!(r#"{{"refresh_token":"{at}"}}"#);
         let app = build_app(test_state(3600));
-        let (status, resp) = call(app, "POST", "/api/auth/refresh", &json_headers(), Some(&body)).await;
+        let (status, resp) = call(
+            app,
+            "POST",
+            "/api/auth/refresh",
+            &json_headers(),
+            Some(&body),
+        )
+        .await;
         assert_eq!(status, 401);
         assert_eq!(resp["error"], "sai loại token, cần refresh token");
     }
@@ -727,7 +799,14 @@ mod tests {
     async fn refresh_with_garbage_token_returns_401() {
         let body = r#"{"refresh_token":"fake.token.here"}"#;
         let app = build_app(test_state(3600));
-        let (status, resp) = call(app, "POST", "/api/auth/refresh", &json_headers(), Some(body)).await;
+        let (status, resp) = call(
+            app,
+            "POST",
+            "/api/auth/refresh",
+            &json_headers(),
+            Some(body),
+        )
+        .await;
         assert_eq!(status, 401);
         assert_eq!(resp["error"], "token không hợp lệ hoặc đã hết hạn");
     }
@@ -750,7 +829,14 @@ mod tests {
             let app = app.clone();
             let body = body.clone();
             set.spawn(async move {
-                call(app, "POST", "/api/auth/refresh", &json_headers(), Some(&body)).await
+                call(
+                    app,
+                    "POST",
+                    "/api/auth/refresh",
+                    &json_headers(),
+                    Some(&body),
+                )
+                .await
             });
         }
 
@@ -782,22 +868,53 @@ mod tests {
         let r1 = {
             let app = app.clone();
             let body = body.clone();
-            tokio::spawn(async move { call(app, "POST", "/api/auth/refresh", &json_headers(), Some(&body)).await })
+            tokio::spawn(async move {
+                call(
+                    app,
+                    "POST",
+                    "/api/auth/refresh",
+                    &json_headers(),
+                    Some(&body),
+                )
+                .await
+            })
         };
         let r2 = {
             let app = app.clone();
-            tokio::spawn(async move { call(app, "POST", "/api/auth/logout", &json_headers(), Some(&body)).await })
+            tokio::spawn(async move {
+                call(
+                    app,
+                    "POST",
+                    "/api/auth/logout",
+                    &json_headers(),
+                    Some(&body),
+                )
+                .await
+            })
         };
         let (s_refresh, _) = r1.await.unwrap();
         let (s_logout, _) = r2.await.unwrap();
 
-        let used = state.used_refresh_jti.lock().unwrap().contains("jti-race-2");
-        let revoked = state.revoked_refresh_jti.lock().unwrap().contains("jti-race-2");
+        let used = state
+            .used_refresh_jti
+            .lock()
+            .unwrap()
+            .contains("jti-race-2");
+        let revoked = state
+            .revoked_refresh_jti
+            .lock()
+            .unwrap()
+            .contains("jti-race-2");
         match (s_refresh, s_logout) {
             (200, 401) => assert!(used && !revoked, "refresh thắng: token phải ở used set"),
             (401, 200) => assert!(revoked && !used, "logout thắng: token phải ở revoked set"),
-            (401, 401) => panic!("không thể cả hai cùng 401 — token hợp lệ mà không bên nào xử lý được"),
-            other => panic!("kết quả bất ngờ: refresh={:?} logout={:?}", other.0, other.1),
+            (401, 401) => {
+                panic!("không thể cả hai cùng 401 — token hợp lệ mà không bên nào xử lý được")
+            }
+            other => panic!(
+                "kết quả bất ngờ: refresh={:?} logout={:?}",
+                other.0, other.1
+            ),
         }
     }
 
@@ -806,7 +923,14 @@ mod tests {
         let rt = refresh_token(TEST_SECRET, 3600, "jti-logout-1");
         let body = format!(r#"{{"refresh_token":"{rt}"}}"#);
         let app = build_app(test_state(3600));
-        let (status, resp) = call(app, "POST", "/api/auth/logout", &json_headers(), Some(&body)).await;
+        let (status, resp) = call(
+            app,
+            "POST",
+            "/api/auth/logout",
+            &json_headers(),
+            Some(&body),
+        )
+        .await;
         assert_eq!(status, 200);
         assert_eq!(resp["status"], "logged_out");
     }
@@ -819,9 +943,23 @@ mod tests {
         let state = test_state(3600);
         let app = build_app(state.clone());
 
-        let (s1, _) = call(app.clone(), "POST", "/api/auth/logout", &json_headers(), Some(&body)).await;
+        let (s1, _) = call(
+            app.clone(),
+            "POST",
+            "/api/auth/logout",
+            &json_headers(),
+            Some(&body),
+        )
+        .await;
         assert_eq!(s1, 200);
-        let (s2, resp) = call(app, "POST", "/api/auth/refresh", &json_headers(), Some(&body)).await;
+        let (s2, resp) = call(
+            app,
+            "POST",
+            "/api/auth/refresh",
+            &json_headers(),
+            Some(&body),
+        )
+        .await;
         assert_eq!(s2, 401);
         assert_eq!(resp["error"], "refresh token đã bị thu hồi");
     }
@@ -832,9 +970,23 @@ mod tests {
         let body = format!(r#"{{"refresh_token":"{rt}"}}"#);
         let app = build_app(test_state(3600));
 
-        let (s1, _) = call(app.clone(), "POST", "/api/auth/logout", &json_headers(), Some(&body)).await;
+        let (s1, _) = call(
+            app.clone(),
+            "POST",
+            "/api/auth/logout",
+            &json_headers(),
+            Some(&body),
+        )
+        .await;
         assert_eq!(s1, 200);
-        let (s2, resp) = call(app, "POST", "/api/auth/logout", &json_headers(), Some(&body)).await;
+        let (s2, resp) = call(
+            app,
+            "POST",
+            "/api/auth/logout",
+            &json_headers(),
+            Some(&body),
+        )
+        .await;
         assert_eq!(s2, 401);
         assert_eq!(resp["error"], "refresh token đã bị thu hồi");
     }
@@ -845,7 +997,14 @@ mod tests {
         let at = access_token(TEST_SECRET, 3600);
         let body = format!(r#"{{"refresh_token":"{at}"}}"#);
         let app = build_app(test_state(3600));
-        let (status, resp) = call(app, "POST", "/api/auth/logout", &json_headers(), Some(&body)).await;
+        let (status, resp) = call(
+            app,
+            "POST",
+            "/api/auth/logout",
+            &json_headers(),
+            Some(&body),
+        )
+        .await;
         assert_eq!(status, 401);
         assert_eq!(resp["error"], "sai loại token, cần refresh token");
     }
@@ -859,8 +1018,22 @@ mod tests {
         let body2 = format!(r#"{{"refresh_token":"{rt2}"}}"#);
         let app = build_app(test_state(3600));
 
-        call(app.clone(), "POST", "/api/auth/logout", &json_headers(), Some(&body1)).await;
-        let (status, _) = call(app, "POST", "/api/auth/refresh", &json_headers(), Some(&body2)).await;
+        call(
+            app.clone(),
+            "POST",
+            "/api/auth/logout",
+            &json_headers(),
+            Some(&body1),
+        )
+        .await;
+        let (status, _) = call(
+            app,
+            "POST",
+            "/api/auth/refresh",
+            &json_headers(),
+            Some(&body2),
+        )
+        .await;
         assert_eq!(status, 200);
     }
 
@@ -871,7 +1044,10 @@ mod tests {
         let app = build_app(test_state(3600));
         let (status, body) = call(app, "GET", "/api/khong-ton-tai", &[], None).await;
         assert_eq!(status, 404);
-        assert!(body["error"].as_str().unwrap().contains("/api/khong-ton-tai"));
+        assert!(body["error"]
+            .as_str()
+            .unwrap()
+            .contains("/api/khong-ton-tai"));
     }
 
     #[tokio::test]
