@@ -27,15 +27,49 @@ cleanup() {
   [ "$any_fail" = "0" ] && rm -rf "$WORKDIR"
   return 0
 }
-trap cleanup EXIT
+# (trap được gán sau khi cấp slot xong — xem release_slots phía dưới)
+
+# --- Cấp dải port riêng, không trùng kể cả khi chạy song song nhiều lần ---
+# Mỗi instance flaky-check (song song trên cùng máy) giành một "slot" qua
+# mkdir nguyên tử trên /tmp/flaky-check.d/slot-<i>: ai tạo trước thắng slot i.
+# Port của vòng n = BASE + slot*SLOT + n:
+#   - cùng lần chạy: khác n nên khác nhau;
+#   - 2 lần chạy song song: khác slot nên KHÔNG BAO GIỜ trùng -> hết race
+#     port, không cần phụ thuộc retry bind của verify.sh.
+# Giới hạn: slot < 100, ROUNDS <= 255 => port tối đa 41000 + 99*256 + 255.
+BASE=41000
+SLOT=256           # dung lượng 1 dải port: tối đa 255 vòng
+MARKDIR=/tmp/flaky-check.d
+mkdir -p "$MARKDIR"
+SLOT_IDX=""
+for i in $(seq 0 99); do
+  if mkdir "$MARKDIR/slot-$i" 2>/dev/null; then
+    SLOT_IDX=$i
+    echo $$ > "$MARKDIR/slot-$i/pid"   # chủ sở hữu, để dọn đúng slot của mình
+    break
+  fi
+done
+if [ -z "$SLOT_IDX" ]; then
+  echo "lỗi: hết slot port (>100 lần flaky-check chạy song song)" >&2
+  exit 1
+fi
+release_slots() {
+  # Chỉ dọn slot của chính mình (pid khớp) — slot instance khác giữ nguyên.
+  local d
+  for d in "$MARKDIR"/slot-*; do
+    [ -d "$d" ] || continue
+    [ "$(cat "$d/pid" 2>/dev/null)" = "$$" ] && rm -f "$d/pid" && rmdir "$d" 2>/dev/null
+  done
+  return 0
+}
+trap 'cleanup; release_slots' EXIT
 
 run_one() {
   local n="$1"
   local log="$WORKDIR/run-$n.log"
-  # Port = PID cha + n*137, trong [41000,55000): 2 vòng cùng lần chạy luôn khác
-  # nhau (137 không chia 10000); chạy song song 2 lần flaky-check có thể trùng
-  # nhưng verify.sh có retry bind 5 lần nên vẫn chịu được.
-  PORT=$((41000 + ($$ + n * 137) % 13000))
+  # Port = BASE + slot*256 + n — không bao giờ trùng giữa 2 lần chạy song song
+  # (khác slot) lẫn giữa các vòng cùng lần chạy (khác n).
+  PORT=$((BASE + SLOT_IDX * SLOT + n))
   # BẮT BUỘC export: verify.sh dùng ${PORT:-3100} — không export thì subprocess
   # không thấy biến shell thông thường -> mọi vòng cùng dùng port 3100 + DB
   # verify-app.db dùng chung -> đụng độ nhãn dán (bug từng gặp: 0/6 pass).

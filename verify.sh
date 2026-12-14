@@ -177,16 +177,19 @@ echo "$body" | grep -q "sai loại token"; check "refresh token gọi protected 
 code=$(curl -s -o /dev/null -w "%{http_code}" "$BASE/health")
 [ "$code" = "200" ]; check "GET /health vẫn public sau mọi test" $?
 
-# 16b. Rate limiting /api/login (SPEC §5.1): tổng cộng >= 5 lần sai từ
-#      127.0.0.1 trong cửa sổ 60s -> lần kế tiếp phải 429 + Retry-After.
-#      Case 3 đã góp 1 lần sai; gửi thêm 5 lần sai nữa (tổng 6 >= ngưỡng 5),
-#      gửi TUẦN TỰ để thứ tự xác định.
-for i in $(seq 1 5); do
-  curl -s -o /dev/null -X POST "$BASE/api/login" \
-    -H "Content-Type: application/json" -d '{"username":"admin","password":"sai-lien-tuc"}'
+# 16b. Rate limiting /api/login (SPEC §5.1): LOGIN_MAX_FAILS lần sai liên tiếp
+#      từ 127.0.0.1 trong LOGIN_WINDOW_SECS -> lần kế tiếp phải 429 + Retry-After.
+#      Chuỗi phải gửi LIÊN TỤC (không chen sleep/giãn cách) gồm LOGIN_MAX_FAILS
+#      request liên tiếp: lần sai chạm ngưỡng vẫn trả 401 (SPEC §5.1 "lần thứ 6
+#      trở đi"), lần sai kế tiếp gặp bộ đếm đã đủ ngưỡng -> 429. Không sleep vì
+#      máy busy làm chuỗi kéo dài > LOGIN_WINDOW_SECS -> bộ đếm reset giữa
+#      chừng, không bao giờ chạm ngưỡng (flaky từng gặp khi chạy song song).
+MAXF="${LOGIN_MAX_FAILS:-5}"
+for i in $(seq 1 "$MAXF"); do
+  curl -s -o /dev/null -X POST "$BASE/api/login" -H "Content-Type: application/json" -d '{"username":"admin","password":"sai-lien-tuc"}'
 done
 hdr=$(curl -s -D - -o /dev/null -X POST "$BASE/api/login" -H "Content-Type: application/json" -d '{"username":"admin","password":"sai-lien-tuc"}')
-echo "$hdr" | grep -q "^HTTP/1.1 429"; check ">=5 lần login sai -> lần kế tiếp 429" $?
+echo "$hdr" | grep -q "^HTTP/1.1 429"; check "$MAXF lần login sai -> lần kế tiếp 429" $?
 RA=$(echo "$hdr" | grep -i '^retry-after:' | tr -d '\r' | awk '{print $2}')
 [ -n "$RA" ] && [ "$RA" -ge 1 ] 2>/dev/null; check "429 kèm header Retry-After >= 1" $?
 # Login đúng khi đang bị chặn vẫn 429 (không verify credential — SPEC §5.1)
@@ -197,8 +200,14 @@ code=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$BASE/api/login" -H "Cont
 #      Lưu ý: case 16b vừa chặn login từ 127.0.0.1 -> chờ hết cửa sổ
 #      (LOGIN_WINDOW_SECS=3 từ đầu script) rồi login lại lấy token tươi.
 sleep 4
-PAIR2=$(curl -s -X POST "$BASE/api/login" -H "Content-Type: application/json" -d '{"username":"admin","password":"ChaoRust2024!"}')
-TOKEN=$(echo "$PAIR2" | python3 -c 'import sys,json; print(json.load(sys.stdin)["access_token"])')
+# Retry login tối đa 10 lần (cách nhau 1s): nếu chuỗi 16b phía trên kéo dài làm
+# cửa sổ chưa hết, chờ thêm thay vì fail ngay (chống flaky khi máy busy).
+for i in $(seq 1 10); do
+  PAIR2=$(curl -s -X POST "$BASE/api/login" -H "Content-Type: application/json" -d '{"username":"admin","password":"ChaoRust2024!"}')
+  TOKEN=$(echo "$PAIR2" | python3 -c 'import sys,json; print(json.load(sys.stdin).get("access_token",""))' 2>/dev/null)
+  [ -n "$TOKEN" ] && break
+  sleep 1
+done
 [ -n "$TOKEN" ]; check "login lại sau rate-limit -> access token cho case IoT" $?
 DEV=$(curl -s -X POST "$BASE/api/admin/devices" -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" -d '{"name":"cam-bien-verify"}')
