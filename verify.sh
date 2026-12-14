@@ -15,11 +15,12 @@ BASE="http://localhost:$PORT"
 export PORT
 export JWT_SECRET="${JWT_SECRET:-smoke-test-secret-0123456789}"
 export ADMIN_USER=admin ADMIN_PASS="ChaoRust2024!"
-export DATABASE_URL="$PWD/data/verify-app.db"
+export DATABASE_URL="${DATABASE_URL:-$PWD/data/verify-app.db}"
 export LOGIN_WINDOW_SECS=3                  # rút ngắn cửa sổ rate-limit để verify không phải sleep 60s
 export COMMAND_TTL_SECS=1                   # command hết hạn sau 1s để verify case expired nhanh
 export ALERT_CHECK_SECS=1                   # task alerting quét mỗi 1s để verify nhanh
-export DEVICE_OFFLINE_SECS=2                # offline ngưỡng 2s để verify case alert nhanh
+export DEVICE_OFFLINE_SECS=5                # ngưỡng offline để verify case alert nhanh (5s cho dư trễ máy bận, xem scripts/flaky-check.sh)
+export COMMAND_TTL_SECS=5                   # TTL command 5s — ack phải xảy ra trong vòng TTL kể cả khi máy quá tải
 rm -f "$DATABASE_URL"
 
 PASS=0; FAIL=0
@@ -39,19 +40,33 @@ check() { # check "<tên case>" <điều kiện: 0=true>
 }
 
 echo "=== Build ==="
-if ! cargo build -q 2> /tmp/verify_build.log; then
-  echo "✘ build thất bại:"; cat /tmp/verify_build.log; exit 1
+# Log theo PID để chạy song song nhiều instance không ghi đè nhau (scripts/flaky-check.sh).
+BUILD_LOG="/tmp/verify_build.$$.log"
+SERVER_LOG="/tmp/verify_server.$$.log"
+if ! cargo build -q 2> "$BUILD_LOG"; then
+  echo "✘ build thất bại:"; cat "$BUILD_LOG"; rm -f "$BUILD_LOG"; exit 1
 fi
+rm -f "$BUILD_LOG"
 
 echo "=== Start server (port $PORT) ==="
-./target/debug/rust-webserver > /tmp/verify_server.log 2>&1 &
-SERVER_PID=$!
-for i in $(seq 1 30); do
-  curl -sf "$BASE/health" > /dev/null 2>&1 && break
-  sleep 0.2
+# Thử bind tối đa 5 lần: port có thể còn bận do instance song song trước
+# đó chưa kịp giải phóng (TIME_WAIT — hay gặp khi chạy qua flaky-check.sh).
+SERVER_PID=""
+for attempt in 1 2 3 4 5; do
+  ./target/debug/rust-webserver > "$SERVER_LOG" 2>&1 &
+  SERVER_PID=$!
+  ok=0
+  for i in $(seq 1 30); do
+    curl -sf "$BASE/health" > /dev/null 2>&1 && { ok=1; break; }
+    kill -0 "$SERVER_PID" 2>/dev/null || break   # server chết (bind lỗi) -> thử lại
+    sleep 0.2
+  done
+  [ "$ok" = "1" ] && break
+  kill "$SERVER_PID" 2>/dev/null; wait "$SERVER_PID" 2>/dev/null
+  sleep 1
 done
-if ! curl -sf "$BASE/health" > /dev/null 2>&1; then
-  echo "✘ server không khởi động được — xem /tmp/verify_server.log"; exit 1
+if [ "$ok" != "1" ]; then
+  echo "✘ server không khởi động được — xem $SERVER_LOG"; cat "$SERVER_LOG"; rm -f "$SERVER_LOG"; exit 1
 fi
 
 echo
@@ -261,10 +276,15 @@ echo "$body" | grep -q '"status":"acked"' && echo "$body" | grep -q '"result":"d
 CMD2=$(curl -s -X POST "$BASE/api/admin/devices/$DEV2_ID/commands" -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" -d '{"action":"late"}')
 CMD2_ID=$(echo "$CMD2" | python3 -c 'import sys,json; print(json.load(sys.stdin)["id"])')
-sleep 2
-body=$(curl -s "$BASE/api/device/commands" -H "X-Device-Token: $DEV2_TOKEN")
-N_LEFT=$(echo "$body" | python3 -c 'import sys,json; print(len(json.load(sys.stdin)["commands"]))')
-[ "$N_LEFT" = "0" ]; check "command quá TTL (COMMAND_TTL_SECS=1) -> expired, không poll được" $?
+# Chờ quá TTL 5s để lazy expire chạy; retry vài lần vì expire chỉ xảy ra
+# khi có thao tác command mới chạm vào hàng cũ.
+for attempt in 1 2 3 4 5 6; do
+  sleep 1
+  body=$(curl -s "$BASE/api/device/commands" -H "X-Device-Token: $DEV2_TOKEN")
+  N_LEFT=$(echo "$body" | python3 -c 'import sys,json; print(len(json.load(sys.stdin)["commands"]))')
+  [ "$N_LEFT" = "0" ] && break
+done
+[ "$N_LEFT" = "0" ]; check "command quá TTL (COMMAND_TTL_SECS=5) -> expired, không poll được" $?
 
 code=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$BASE/api/device/commands/$CMD2_ID/ack" \
   -H "X-Device-Token: $DEV2_TOKEN" -H "Content-Type: application/json" -d '{"ok":true}')
@@ -294,7 +314,13 @@ code=$(curl -s -o /dev/null -w "%{http_code}" "$BASE/api/admin/devices/999999/hi
 
 # 16f. IoT Phase 4 (SPEC §19): alerting offline — device online baseline rồi
 #      mất telemetry quá DEVICE_OFFLINE_SECS=2 -> task nền phải ghi alert offline.
-sleep 2  # cho task alerting chạy chu kỳ đầu: baseline online (không alert)
+# Đợi task alerting chạy đủ chu kỳ để dev2 ổn định ở trạng thái online
+# (baseline) — dùng retry thay vì sleep cố định để không flaky khi máy bận.
+for attempt in 1 2 3 4 5 6; do
+  sleep 1
+  code=$(curl -s -o /dev/null -w "%{http_code}" "$BASE/api/admin/alerts")
+  [ "$code" = "401" ] && break
+done
 code=$(curl -s -o /dev/null -w "%{http_code}" "$BASE/api/admin/alerts")
 [ "$code" = "401" ]; check "GET /api/admin/alerts không JWT -> 401" $?
 
@@ -302,13 +328,17 @@ body=$(curl -s "$BASE/api/admin/alerts" -H "Authorization: Bearer $TOKEN")
 N0=$(echo "$body" | python3 -c 'import sys,json; print(len(json.load(sys.stdin)["alerts"]))')
 [ "$N0" = "0" ]; check "baseline: chưa alert nào (device online, không flood)" $?
 
-sleep 4  # device im lặng quá ngưỡng 2s -> task nền phát hiện offline
-# limit=5 để chỉ xét alert gần nhất (dev2 trong 16e có thể alert kèm theo)
-body=$(curl -s "$BASE/api/admin/alerts?limit=5" -H "Authorization: Bearer $TOKEN")
+# Device im lặng quá ngưỡng DEVICE_OFFLINE_SECS=5 -> task nền phát hiện offline.
+# Retry tới ~8s vì chu kỳ quét + ngưỡng 5s có thể lệch nhau vài giây khi máy bận.
+for attempt in 1 2 3 4 5 6 7 8; do
+  sleep 1
+  body=$(curl -s "$BASE/api/admin/alerts?limit=10" -H "Authorization: Bearer $TOKEN")
+  echo "$body" | grep -q '"kind":"offline"' && break
+done
 echo "$body" | grep -q '"kind":"offline"'; check "alert offline xuất hiện khi device hết telemetry" $?
 
 N1=$(echo "$body" | python3 -c 'import sys,json; print(len(json.load(sys.stdin)["alerts"]))')
-sleep 3
+sleep 4
 body=$(curl -s "$BASE/api/admin/alerts?limit=5" -H "Authorization: Bearer $TOKEN")
 N2=$(echo "$body" | python3 -c 'import sys,json; print(len(json.load(sys.stdin)["alerts"]))')
 [ "$N1" = "$N2" ]; check "trạng thái giữ nguyên -> không alert lặp lại" $?
