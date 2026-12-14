@@ -16,7 +16,11 @@ export PORT
 export JWT_SECRET="${JWT_SECRET:-smoke-test-secret-0123456789}"
 export ADMIN_USER=admin ADMIN_PASS="ChaoRust2024!"
 export DATABASE_URL="${DATABASE_URL:-$PWD/data/verify-app.db}"
-export LOGIN_WINDOW_SECS=3                  # rút ngắn cửa sổ rate-limit để verify không phải sleep 60s
+export LOGIN_WINDOW_SECS=15                 # rút ngắn cửa sổ rate-limit để verify không phải sleep 60s.
+#                                      # >= 15s: chuỗi login sai case 16b (Argon2 mỗi
+#                                      # request ~0.26s) phải CHẠY XONG trong cửa sổ kể cả khi
+#                                      # 8 verify song song làm máy chậm gấp nhiều lần; cửa sổ
+#                                      # 3s từng khiến bộ đếm reset giữa chừng -> flaky.
 export COMMAND_TTL_SECS=1                   # command hết hạn sau 1s để verify case expired nhanh
 export ALERT_CHECK_SECS=1                   # task alerting quét mỗi 1s để verify nhanh
 export DEVICE_OFFLINE_SECS=5                # ngưỡng offline để verify case alert nhanh (5s cho dư trễ máy bận, xem scripts/flaky-check.sh)
@@ -52,11 +56,22 @@ echo "=== Start server (port $PORT) ==="
 # Thử bind tối đa 5 lần: port có thể còn bận do instance song song trước
 # đó chưa kịp giải phóng (TIME_WAIT — hay gặp khi chạy qua flaky-check.sh).
 SERVER_PID=""
-for attempt in 1 2 3 4 5; do
+# Khi máy quá tải (8 verify song song), một attempt có thể cần nhiều lần thử:
+# vòng bind chỉ là 5 lần x sleep 1 (~5s), không đủ nếu port cũ còn kẹt do
+# instance trước chưa kịp chết hẳn -> nhân đôi số attempt lên 10.
+for attempt in $(seq 1 10); do
+  # Trước mỗi attempt: chờ port thật sự trống (không ai LISTEN) tối đa 10s.
+  # Máy busy (8 verify song song) làm server cũ của attempt trước chưa kịp
+  # giải phóng -> bind ngay sẽ dính "Address already in use". Dùng bash /dev/tcp
+  # probe LISTEN (khác với TIME_WAIT — TIME_WAIT không chặn bind mới có SO_REUSEADDR).
+  for w in $(seq 1 50); do
+    (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null && { exec 3>&- 3<&-; { sleep 0.2; continue; }; }
+    break
+  done
   ./target/debug/rust-webserver > "$SERVER_LOG" 2>&1 &
   SERVER_PID=$!
   ok=0
-  for i in $(seq 1 30); do
+  for i in $(seq 1 50); do
     curl -sf "$BASE/health" > /dev/null 2>&1 && { ok=1; break; }
     kill -0 "$SERVER_PID" 2>/dev/null || break   # server chết (bind lỗi) -> thử lại
     sleep 0.2
@@ -199,7 +214,7 @@ code=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$BASE/api/login" -H "Cont
 # 16c. IoT Phase 1 (SPEC §10–§13): device CRUD + token + telemetry + state.
 #      Lưu ý: case 16b vừa chặn login từ 127.0.0.1 -> chờ hết cửa sổ
 #      (LOGIN_WINDOW_SECS=3 từ đầu script) rồi login lại lấy token tươi.
-sleep 4
+sleep 16   # > LOGIN_WINDOW_SECS=15 để chắc chắn cửa sổ đã trôi
 # Retry login tối đa 10 lần (cách nhau 1s): nếu chuỗi 16b phía trên kéo dài làm
 # cửa sổ chưa hết, chờ thêm thay vì fail ngay (chống flaky khi máy busy).
 for i in $(seq 1 10); do
